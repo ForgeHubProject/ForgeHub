@@ -106,6 +106,9 @@ model User {
   reactions        Reaction[]
   recoveryCodes    RecoveryCode[]
   loginChallenges  LoginChallenge[]
+
+  // Linked GitHub account (#320).
+  githubIdentity   GithubIdentity?
 }
 
 model PersonalAccessToken {
@@ -1494,6 +1497,20 @@ model ProtectedTag {
   repo Repo @relation(fields: [repoId], references: [id], onDelete: Cascade)
 
   @@unique([repoId, pattern])
+}
+// ─── Linked GitHub account (issue #320) ──────────────────────────────────────
+// The GitHub identity a user proved through GitHub's OAuth sign-in. Keyed by
+// GitHub's numeric user id, never the login: logins can be renamed and later
+// taken by someone else. One link per user, one user per GitHub id. No GitHub
+// access token is kept. `login` is for display only and may go stale.
+model GithubIdentity {
+  id        String   @id @default(cuid())
+  userId    String   @unique
+  githubId  Int      @unique
+  login     String
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 }
 
 // ─── Organizations & teams (issue #114) ──────────────────────────────────────────
