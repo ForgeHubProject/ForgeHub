@@ -63,6 +63,7 @@ import { timelineRoutes } from "./routes/timeline.js";
 import { webhookRoutes } from "./routes/webhooks.js";
 import { ciRoutes } from "./routes/ci.js";
 import { userKeyRoutes } from "./routes/user-keys.js";
+import { githubLinkRoutes } from "./routes/github-link.js";
 import { deployKeyRoutes } from "./routes/deploy-keys.js";
 import { profileRoutes } from "./routes/profile.js";
 import { socialPreviewRoutes } from "./routes/social-preview.js";
@@ -234,6 +235,7 @@ export async function buildServer() {
   await app.register(webhookRoutes);
   await app.register(ciRoutes);
   await app.register(userKeyRoutes);
+  await app.register(githubLinkRoutes);
   await app.register(deployKeyRoutes);
 
   await app.register(projectRoutes);
