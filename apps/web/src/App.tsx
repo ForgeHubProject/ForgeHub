@@ -20,6 +20,7 @@ import { RepoListPage } from "./pages/RepoListPage";
 import { RepoPage } from "./pages/RepoPage";
 import { SearchPage } from "./pages/SearchPage";
 import { SettingsTokensPage } from "./pages/SettingsTokensPage";
+import { SettingsGithubPage } from "./pages/SettingsGithubPage";
 import { SettingsProfilePage } from "./pages/SettingsProfilePage";
 import { SettingsAccountPage } from "./pages/SettingsAccountPage";
 import { SettingsAppearancePage } from "./pages/SettingsAppearancePage";
@@ -217,6 +218,16 @@ function AppRoutes() {
         element={
           authed ? (
             <SettingsTokensPage token={token!} user={user!} onLogout={handleLogout} />
+          ) : (
+            signIn
+          )
+        }
+      />
+      <Route
+        path="/settings/github"
+        element={
+          authed ? (
+            <SettingsGithubPage token={token!} user={user!} onLogout={handleLogout} />
           ) : (
             signIn
           )
