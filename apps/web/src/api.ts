@@ -2997,6 +2997,29 @@ export async function deleteSSHKey(token: string, id: string): Promise<void> {
   return req(`/user/keys/${id}`, { method: "DELETE", token });
 }
 
+// ─── Linked GitHub account (issue #320) ───────────────────────────────────────
+
+export type GithubLink = { githubId: number; login: string; linkedAt: string };
+
+/** Whether linking is turned on for this server, and the account linked (if any). */
+export async function getGithubLink(token: string): Promise<{ enabled: boolean; link: GithubLink | null }> {
+  return req("/user/github", { token });
+}
+
+/** Step 1: the GitHub sign-in URL to send the browser to. */
+export async function startGithubLink(token: string, redirectUri: string): Promise<{ url: string }> {
+  return req("/user/github/start", { method: "POST", token, body: JSON.stringify({ redirectUri }) });
+}
+
+/** Step 3: GitHub sent the browser back with a code; the server checks it and saves the link. */
+export async function finishGithubLink(token: string, code: string, state: string): Promise<GithubLink> {
+  return req("/user/github/finish", { method: "POST", token, body: JSON.stringify({ code, state }) });
+}
+
+export async function unlinkGithub(token: string): Promise<void> {
+  return req("/user/github", { method: "DELETE", token });
+}
+
 export async function listDeployKeys(token: string, handle: string, repoName: string): Promise<{ keys: DeployKey[] }> {
   return req(`/repos/${handle}/${repoName}/keys`, { token });
 }
