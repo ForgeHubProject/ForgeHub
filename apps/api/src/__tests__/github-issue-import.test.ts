@@ -189,16 +189,16 @@ describe("importStep", () => {
     vi.mocked(prisma.issue.findMany).mockResolvedValueOnce([{ id: "is-1", number: 1 }] as never);
     vi.mocked(prisma.pullRequest.findMany).mockResolvedValueOnce([{ id: "pr-2", number: 2 }] as never);
     answer([
-      { body: "Same here", user: { login: "mona" }, created_at: "2025-01-01T10:00:00Z", issue_url: "https://api.github.com/repos/octocat/Hello-World/issues/1" },
+      { body: "Same here", user: { login: "mona", id: 583231 }, created_at: "2025-01-01T10:00:00Z", issue_url: "https://api.github.com/repos/octocat/Hello-World/issues/1" },
       { body: "LGTM", user: { login: "hubot" }, created_at: "2025-01-02T10:00:00Z", issue_url: "https://api.github.com/repos/octocat/Hello-World/issues/2" },
       { body: "On something not here", user: { login: "x" }, issue_url: "https://api.github.com/repos/octocat/Hello-World/issues/99" },
     ]);
     await importStep(job({ stage: "comments" }), source, "ghost-id");
     expect(ops("issueComment.create").map((o) => o.args.data!)).toEqual([
-      { issueId: "is-1", authorId: "ghost-id", importedAuthor: "mona", body: "Same here", createdAt: new Date("2025-01-01T10:00:00Z"), updatedAt: new Date("2025-01-01T10:00:00Z") },
+      { issueId: "is-1", authorId: "ghost-id", importedAuthor: "mona", importedAuthorId: 583231, body: "Same here", createdAt: new Date("2025-01-01T10:00:00Z"), updatedAt: new Date("2025-01-01T10:00:00Z") },
     ]);
     expect(ops("pullRequestComment.create").map((o) => o.args.data!)).toEqual([
-      { pullRequestId: "pr-2", authorId: "ghost-id", importedAuthor: "hubot", body: "LGTM", createdAt: new Date("2025-01-02T10:00:00Z"), updatedAt: new Date("2025-01-02T10:00:00Z") },
+      { pullRequestId: "pr-2", authorId: "ghost-id", importedAuthor: "hubot", importedAuthorId: null, body: "LGTM", createdAt: new Date("2025-01-02T10:00:00Z"), updatedAt: new Date("2025-01-02T10:00:00Z") },
     ]);
     expect(cursor()).toEqual({ stage: "releases", page: 1, comments: { increment: 2 } });
   });
