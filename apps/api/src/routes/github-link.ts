@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 import { publicBase } from "../email-notify.js";
-import { ghostUser } from "../ghost.js";
+import { findGhost } from "../ghost.js";
 import { prisma } from "../prisma.js";
 import { canRead, repoAccessInclude } from "../repo-access.js";
 
@@ -98,8 +98,8 @@ async function saveLink(userId: string, gh: { id: number; login: string }) {
 
 /** What was imported under `githubId` and the ghost still holds, in repositories `userId` can read. */
 async function claimable(userId: string, githubId: number) {
-  const ghost = await ghostUser();
-  if (!ghost) return null; // a person holds the name "ghost", so nothing was imported
+  const ghost = await findGhost();
+  if (!ghost) return null; // no ghost (or a person holds the name), so nothing was imported
   // `importedAuthor` still set: shown as imported, so nobody has claimed it.
   const mine = { importedAuthorId: githubId, authorId: ghost.id, importedAuthor: { not: null } };
   const repos = await prisma.repo.findMany({

@@ -11,10 +11,10 @@ vi.mock("../prisma.js", () => {
     },
   };
 });
-vi.mock("../ghost.js", () => ({ ghostUser: vi.fn() }));
+vi.mock("../ghost.js", () => ({ findGhost: vi.fn() }));
 
 import { prisma } from "../prisma.js";
-import { ghostUser } from "../ghost.js";
+import { findGhost } from "../ghost.js";
 import { createTestServer, authHeader } from "./helpers/server.js";
 import type { FastifyInstance } from "fastify";
 
@@ -69,7 +69,7 @@ describe("Link a GitHub account (#320)", () => {
     vi.stubEnv("FORGEHUB_GITHUB_CLIENT_ID", "client-id");
     vi.stubEnv("FORGEHUB_GITHUB_CLIENT_SECRET", "client-secret");
     vi.stubEnv("PUBLIC_URL", "https://forgehub.example/");
-    vi.mocked(ghostUser).mockResolvedValue({ id: "ghost-id" });
+    vi.mocked(findGhost).mockResolvedValue({ id: "ghost-id" });
     vi.mocked(prisma.repo.findMany).mockResolvedValue([]);
     for (const name of TABLES) table(name).findMany.mockResolvedValue([]);
   });
@@ -167,7 +167,7 @@ describe("Claim work imported from GitHub (#324)", () => {
   afterAll(async () => { await app.close(); });
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(ghostUser).mockResolvedValue({ id: "ghost-id" });
+    vi.mocked(findGhost).mockResolvedValue({ id: "ghost-id" });
     vi.mocked(prisma.repo.findMany).mockResolvedValue([]);
     for (const name of TABLES) table(name).findMany.mockResolvedValue([]);
   });
@@ -212,9 +212,9 @@ describe("Claim work imported from GitHub (#324)", () => {
     expect(prisma.$transaction).toHaveBeenCalledTimes(1);
   });
 
-  it("claims nothing when a person holds the name ghost", async () => {
+  it("claims nothing without a ghost, and never creates one", async () => {
     db.findUnique.mockResolvedValue(LINKED as never);
-    vi.mocked(ghostUser).mockResolvedValue(null);
+    vi.mocked(findGhost).mockResolvedValue(null);
     expect((await call("POST", "/user/github/claim", ME)).json()).toEqual({ claimed: 0 });
     expect(prisma.repo.findMany).not.toHaveBeenCalled();
   });

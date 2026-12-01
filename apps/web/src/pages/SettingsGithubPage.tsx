@@ -101,6 +101,7 @@ export function SettingsGithubPage({ token, user, onLogout }: Props) {
     setBusy(true);
     try {
       const { claimed } = await claimGithubWork(token);
+      setClaimable(0);
       toast(`Claimed ${claimed} ${claimed === 1 ? "item" : "items"} imported from GitHub`, { tone: "success" });
       load();
     } catch (err) {

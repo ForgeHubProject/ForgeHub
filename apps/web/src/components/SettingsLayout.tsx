@@ -44,6 +44,8 @@ export const SETTINGS_NAV: Array<{ group?: string; items: Array<{ to: string; la
 ];
 
 /** The sidebar, without "GitHub account" unless the server has linking on (#324). */
+let githubLinkOn = false; // the last answer, so moving between settings pages doesn't re-hide the entry
+
 export function settingsNav(githubLink: boolean) {
   return SETTINGS_NAV.map((s) => ({ ...s, items: s.items.filter((i) => githubLink || i.to !== "/settings/github") }));
 }
@@ -53,9 +55,9 @@ export function settingsNav(githubLink: boolean) {
  * sidebar on the left, the page on the right.
  */
 export function SettingsLayout({ token, user, onLogout, children }: { token: string; user: User; onLogout: () => void; children: React.ReactNode }) {
-  const [githubLink, setGithubLink] = useState(false);
+  const [githubLink, setGithubLink] = useState(githubLinkOn);
   useEffect(() => {
-    getServerInfo().then((info) => setGithubLink(info.githubLink === true)).catch(() => {});
+    getServerInfo().then((info) => setGithubLink((githubLinkOn = info.githubLink === true))).catch(() => {});
   }, []);
   return (
     <div className="flex min-h-screen flex-col bg-fh-canvas">
