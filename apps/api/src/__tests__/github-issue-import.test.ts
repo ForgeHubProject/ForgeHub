@@ -154,7 +154,7 @@ describe("importStep", () => {
     vi.mocked(prisma.label.findMany).mockResolvedValueOnce([{ id: "lb-bug", name: "bug" }] as never);
     vi.mocked(prisma.milestone.findMany).mockResolvedValueOnce([{ id: "ms-2", number: 2 }] as never);
     answer([
-      { number: 1, title: "Crash on start", body: "Steps…", state: "closed", user: { login: "mona" }, labels: [{ name: "bug" }, { name: "not-here" }],
+      { number: 1, title: "Crash on start", body: "Steps…", state: "closed", user: { login: "mona", id: 583231 }, labels: [{ name: "bug" }, { name: "not-here" }],
         milestone: { number: 2 }, created_at: "2025-01-01T00:00:00Z", updated_at: "2025-01-03T00:00:00Z", closed_at: "2025-01-02T00:00:00Z" },
       { number: 2, title: "Add a test", state: "open", user: { login: "hubot" }, pull_request: { url: "…" } },
       { number: 7, title: "Docs", body: null, state: "open", user: { login: "octocat" }, labels: [], created_at: "2025-02-01T00:00:00Z" },
@@ -168,9 +168,9 @@ describe("importStep", () => {
     expect(created[0]).toMatchObject({
       repoId: "repo-1", number: 1, title: "Crash on start", body: "Steps…", state: "CLOSED",
       closedAt: new Date("2025-01-02T00:00:00Z"), createdAt: new Date("2025-01-01T00:00:00Z"), updatedAt: new Date("2025-01-03T00:00:00Z"),
-      authorId: "ghost-id", importedAuthor: "mona", milestoneId: "ms-2", labels: { create: [{ labelId: "lb-bug" }] },
+      authorId: "ghost-id", importedAuthor: "mona", importedAuthorId: 583231, milestoneId: "ms-2", labels: { create: [{ labelId: "lb-bug" }] },
     });
-    expect(created[1]).toMatchObject({ number: 7, state: "OPEN", closedAt: null, importedAuthor: "octocat", milestoneId: null, body: null });
+    expect(created[1]).toMatchObject({ number: 7, state: "OPEN", closedAt: null, importedAuthor: "octocat", importedAuthorId: null, milestoneId: null, body: null });
     // The counter: GitHub's newest (9) first, then the page's highest, the pull request's #2 included.
     expect(vi.mocked(prisma.repo.updateMany).mock.calls[0]![0]).toEqual({ where: { id: "repo-1", lastNumber: { lt: 9 } }, data: { lastNumber: 9 } });
     expect(ops("repo.updateMany")[0]!.args).toEqual({ where: { id: "repo-1", lastNumber: { lt: 7 } }, data: { lastNumber: 7 } });
@@ -234,7 +234,7 @@ describe("importStep", () => {
     }
     const fetchHeads = vi.fn().mockResolvedValue(undefined);
     const pull = (o: Record<string, unknown>) => ({
-      title: "A change", state: "closed", user: { login: "mona" }, created_at: "2025-01-01T00:00:00Z",
+      title: "A change", state: "closed", user: { login: "mona", id: 583231 }, created_at: "2025-01-01T00:00:00Z",
       head: { ref: "feature", sha: H("1"), repo: { full_name: "octocat/Hello-World", owner: { login: "octocat" } } },
       base: { ref: "main", sha: H("0") }, ...o,
     });
@@ -251,7 +251,7 @@ describe("importStep", () => {
       const [merged, closed] = ops("pullRequest.create").map((o) => o.args.data!);
       expect(merged).toMatchObject({
         repoId: "repo-1", number: 4, state: "MERGED", fromBranch: "feature", toBranch: "main", mergedAt: new Date("2025-01-03T00:00:00Z"),
-        mergeCommitSha: H("9"), baseSha: BASE, headSha: H("1"), authorId: "ghost-id", importedAuthor: "mona", isDraft: false,
+        mergeCommitSha: H("9"), baseSha: BASE, headSha: H("1"), authorId: "ghost-id", importedAuthor: "mona", importedAuthorId: 583231, isDraft: false,
         labels: { create: [{ labelId: "lb-bug" }] },
       });
       expect(closed).toMatchObject({ number: 5, state: "CLOSED", fromBranch: "gone", mergedAt: null, mergeCommitSha: null, baseSha: BASE, headSha: H("2") });
@@ -299,7 +299,7 @@ describe("importStep", () => {
     vi.mocked(prisma.release.findMany).mockResolvedValueOnce([{ tagName: "v0.9" }] as never);
     const dl = (name: string) => `https://github.com/octocat/Hello-World/releases/download/v1.0/${name}`;
     answer([
-      { tag_name: "v1.0", name: "First light", body: "Lanterns!", prerelease: true, author: { login: "mona" }, published_at: "2025-03-01T00:00:00Z",
+      { tag_name: "v1.0", name: "First light", body: "Lanterns!", prerelease: true, author: { login: "mona", id: 583231 }, published_at: "2025-03-01T00:00:00Z",
         assets: [
           { name: "game.zip", size: 5, content_type: "application/zip", browser_download_url: dl("game.zip") },
           { name: "trailer.mp4", size: 50_000, content_type: "video/mp4", browser_download_url: dl("trailer.mp4") },
@@ -316,7 +316,7 @@ describe("importStep", () => {
     const [release] = ops("release.create").map((o) => o.args.data!) as Array<Record<string, unknown> & { assets: { create: Array<Record<string, unknown>> } }>;
     expect(ops("release.create")).toHaveLength(1);
     expect(release).toMatchObject({
-      repoId: "repo-1", tagName: "v1.0", name: "First light", isPrerelease: true, authorId: "ghost-id", importedAuthor: "mona",
+      repoId: "repo-1", tagName: "v1.0", name: "First light", isPrerelease: true, authorId: "ghost-id", importedAuthor: "mona", importedAuthorId: 583231,
       createdAt: new Date("2025-03-01T00:00:00Z"),
     });
     expect(release.body).toBe("Lanterns!\n\n---\nThis file was too big to bring over and is still on GitHub: `trailer.mp4`.");
