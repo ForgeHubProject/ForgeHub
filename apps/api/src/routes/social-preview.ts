@@ -4,6 +4,7 @@ import { prisma } from "../prisma.js";
 import { canAdmin, canRead, repoByOwningHandleWhere, resolveRepo } from "../repo-access.js";
 import { readSocialPreview, removeSocialPreview, writeSocialPreview } from "../git-storage.js";
 import { detectImageType } from "./profile.js";
+import { siteOrigin } from "../site-origin.js";
 
 // ─── Social preview (#256) ──────────────────────────────────────────────────────
 //
@@ -22,14 +23,6 @@ export function detectSocialPreviewType(buf: Buffer): "image/png" | "image/jpeg"
   if (kind === "image/png" || kind === "image/jpeg") return kind;
   const head = buf.toString("ascii", 0, 6);
   return head === "GIF87a" || head === "GIF89a" ? "image/gif" : null;
-}
-
-/** The site's own address, for the absolute URLs link previews need. */
-function siteOrigin(request: FastifyRequest): string {
-  const configured = process.env["PUBLIC_URL"]?.trim();
-  if (configured) return configured.replace(/\/+$/, "");
-  const forwarded = String(request.headers["x-forwarded-proto"] ?? "").split(",")[0]?.trim();
-  return `${forwarded || request.protocol}://${request.headers.host ?? "localhost"}`;
 }
 
 const escapeHtml = (text: string) =>

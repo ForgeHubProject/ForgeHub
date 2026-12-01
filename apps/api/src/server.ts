@@ -23,6 +23,8 @@ import { devUiRoutes } from "./routes/dev-ui.js";
 import { entityRoutes } from "./routes/entities.js";
 import { forkRoutes } from "./routes/forks.js";
 import { gitHttpRoutes } from "./routes/git-http.js";
+import { lfsRoutes } from "./routes/lfs.js";
+import { checkLfsSettings } from "./lfs/settings.js";
 import { issueRoutes } from "./routes/issues.js";
 import { designRoutes } from "./routes/designs.js";
 import { labelRoutes } from "./routes/labels.js";
@@ -87,6 +89,7 @@ export async function buildServer() {
   }
 
   registrationMode(); // fail fast on an invalid FORGEHUB_REGISTRATION
+  checkLfsSettings(); // and on invalid Git LFS settings (#305)
 
   const app = Fastify({ logger: true });
 
@@ -240,6 +243,8 @@ export async function buildServer() {
 
   await app.register(projectRoutes);
   await app.register(gitHttpRoutes);
+  // Git LFS beside it (#305): /git/<owner>/<repo>.git/info/lfs.
+  await app.register(lfsRoutes);
 
   // Profiles (issue #115) — registered last so its new /users/* routes sit after
   // the auth surfaces they extend.

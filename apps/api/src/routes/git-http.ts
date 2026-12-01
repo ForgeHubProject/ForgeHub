@@ -15,7 +15,7 @@ import { canRead, canWrite, redirectedRepoId, repoAccessInclude, repoByOwningHan
  * Token carries exactly the scopes it was minted with, so a push can require
  * `repo:write` (issue #87).
  */
-type ActorAuth = { userId: string; scopes: PatScope[] };
+export type ActorAuth = { userId: string; scopes: PatScope[] };
 
 type GitService = "git-upload-pack" | "git-receive-pack";
 
@@ -24,7 +24,7 @@ function pktLine(data: string): string {
   return `${len.toString(16).padStart(4, "0")}${data}`;
 }
 
-function parseRepoNameWithGitSuffix(rawRepo: string): string | null {
+export function parseRepoNameWithGitSuffix(rawRepo: string): string | null {
   const repo = rawRepo.toLowerCase();
   if (!repo.endsWith(".git")) {
     return null;
@@ -47,7 +47,7 @@ async function jwtActor(app: FastifyInstance, token: string): Promise<ActorAuth 
   return { userId: payload.sub, scopes: [...FULL_SCOPES] };
 }
 
-async function resolveActorFromAuthHeader(
+export async function resolveActorFromAuthHeader(
   app: FastifyInstance,
   request: FastifyRequest,
 ): Promise<ActorAuth | undefined> {
@@ -283,7 +283,7 @@ export async function gitHttpRoutes(app: FastifyInstance) {
 }
 
 /** The repository a git URL names, following a rename's redirect (#256) so old clones keep working. */
-async function findRepoForGit(handle: string, name: string) {
+export async function findRepoForGit(handle: string, name: string) {
   const repo = await prisma.repo.findFirst({ where: repoByOwningHandleWhere(handle, name), include: repoAccessInclude });
   if (repo) return repo;
   const id = await redirectedRepoId(handle, name);

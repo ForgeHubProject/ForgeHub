@@ -242,6 +242,9 @@ model Repo {
   pins    ProfilePin[]
   watches Watch[]
 
+  // Git LFS objects this repository may download (#305): see RepoLfsObject.
+  lfsObjects RepoLfsObject[]
+
   // Personal-repo name uniqueness is guaranteed by the globally-unique `storageKey`
   // (`<namespaceHandle>/<name>.git`, built from the OWNING handle). We drop the old
   // `@@unique([ownerId, name])` because org repos keep `ownerId` = creator, so one
@@ -1628,4 +1631,30 @@ model TeamRepoAccess {
 model BackfillMarker {
   name        String   @id
   completedAt DateTime @default(now())
+}
+
+// ─── Git LFS (#305) ──────────────────────────────────────────────────────────
+// An object's bytes are stored once per server, by content, at
+// `<GIT_STORAGE_ROOT>-lfs/<oid[0:2]>/<oid[2:4]>/<oid>`. A repository reaches only
+// the objects it links: knowing a file's hash must never be enough to read it out
+// of someone else's repository, so an upload is asked for again even when the
+// server already holds the bytes for another one.
+model LfsObject {
+  // SHA-256 of the content, lowercase hex.
+  oid       String          @id
+  size      BigInt
+  createdAt DateTime        @default(now())
+  repos     RepoLfsObject[]
+}
+
+model RepoLfsObject {
+  repoId    String
+  oid       String
+  createdAt DateTime @default(now())
+
+  repo   Repo      @relation(fields: [repoId], references: [id], onDelete: Cascade)
+  object LfsObject @relation(fields: [oid], references: [oid], onDelete: Cascade)
+
+  @@id([repoId, oid])
+  @@index([oid])
 }
