@@ -380,6 +380,7 @@ model PullRequest {
   updatedAt   DateTime @updatedAt
   // Brought over from GitHub (#289, phase 3), as on Issue: `author` is then the ghost.
   importedAuthor String?
+  importedAuthorId Int?
 
   repo             Repo                         @relation(fields: [repoId], references: [id], onDelete: Cascade)
   author           User                         @relation(fields: [authorId], references: [id])
@@ -656,6 +657,7 @@ model Issue {
   // Brought over from GitHub (#289): the GitHub username of its author, who has no
   // account here; `author` is then the ghost.
   importedAuthor String?
+  importedAuthorId Int?
 
   repo     Repo          @relation(fields: [repoId], references: [id], onDelete: Cascade)
   author   User          @relation("IssueAuthor",   fields: [authorId],   references: [id])
@@ -687,6 +689,7 @@ model IssueComment {
   updatedAt DateTime @updatedAt
   // Brought over from GitHub (#289), as on Issue.
   importedAuthor String?
+  importedAuthorId Int?
 
   issue  Issue @relation(fields: [issueId], references: [id], onDelete: Cascade)
   author User  @relation("IssueCommentAuthor", fields: [authorId], references: [id])
@@ -1012,6 +1015,7 @@ model Release {
   updatedAt    DateTime @updatedAt
   // Brought over from GitHub (#289), as on Issue: `author` is then the ghost.
   importedAuthor String?
+  importedAuthorId Int?
 
   repo   Repo @relation(fields: [repoId], references: [id], onDelete: Cascade)
   author User @relation("ReleaseAuthor", fields: [authorId], references: [id])
@@ -1063,6 +1067,7 @@ model PullRequestComment {
   updatedAt     DateTime    @updatedAt
   // Brought over from GitHub (#289, phase 3), as on Issue.
   importedAuthor String?
+  importedAuthorId Int?
 
   pullRequest   PullRequest @relation(fields: [pullRequestId], references: [id], onDelete: Cascade)
   author        User        @relation("PRCommentAuthor", fields: [authorId], references: [id])
