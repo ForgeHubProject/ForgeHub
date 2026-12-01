@@ -22,6 +22,7 @@ export const SETTINGS_NAV: Array<{ group?: string; items: Array<{ to: string; la
       { to: "/settings/security", label: "Password and authentication" },
       { to: "/settings/sessions", label: "Sessions" },
       { to: "/settings/keys", label: "SSH keys" },
+      { to: "/settings/github", label: "GitHub account" },
     ],
   },
   {

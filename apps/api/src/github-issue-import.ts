@@ -27,7 +27,7 @@ import { sanitizeAssetName } from "./routes/releases.js";
  * named as GitLab's GitHub importer names them: github/fork/<owner>/<number>/<branch>.
  *
  * Authors have no account here: what they wrote belongs to the ghost, with their
- * GitHub username kept beside it (`importedAuthor`).
+ * GitHub username and number id kept beside it (`importedAuthor`, `importedAuthorId`).
  */
 
 export const PER_PAGE = 100;
@@ -85,7 +85,7 @@ export async function githubGet(path: string): Promise<unknown> {
 }
 
 // What each listing gives that an import keeps. Everything is checked: it comes off the network.
-type GhUser = { login?: unknown } | null | undefined;
+type GhUser = { login?: unknown; id?: unknown } | null | undefined;
 type GhLabel = { name?: unknown; color?: unknown; description?: unknown };
 type GhMilestone = {
   number?: unknown; title?: unknown; description?: unknown; state?: unknown;
@@ -105,6 +105,7 @@ const date = (v: unknown): Date | undefined => {
 };
 const count = (v: unknown): number | null => (typeof v === "number" && Number.isInteger(v) && v > 0 ? v : null);
 const login = (u: GhUser): string | null => text(u?.login, 39);
+const githubId = (u: GhUser): number | null => count(u?.id);
 const list = <T>(v: unknown): T[] => {
   if (!Array.isArray(v)) throw new GithubFailed("GitHub sent an unexpected answer");
   return v as T[];
@@ -222,6 +223,7 @@ export async function importStep(
           updatedAt: date(i.updated_at) ?? createdAt,
           authorId: ghostId,
           importedAuthor: login(i.user),
+          importedAuthorId: githubId(i.user),
           milestoneId: milestoneId.get(count(i.milestone?.number) ?? -1) ?? null,
           labels: { create: [...new Set(names)].map((n) => ({ labelId: labelId.get(n)! })) },
         },
@@ -259,6 +261,7 @@ export async function importStep(
       const data = {
         authorId: ghostId,
         importedAuthor: login(c.user),
+        importedAuthorId: githubId(c.user),
         body: typeof c.body === "string" ? c.body.slice(0, 262_144) : "",
         createdAt,
         updatedAt: date(c.updated_at) ?? createdAt,
@@ -373,6 +376,7 @@ async function importReleases(job: GithubIssueImport, source: { owner: string; n
           isPrerelease: r.prerelease === true,
           authorId: ghostId,
           importedAuthor: login(r.author),
+          importedAuthorId: githubId(r.author),
           createdAt: when,
           updatedAt: when,
           assets: { create: assets },
@@ -508,6 +512,7 @@ async function importPulls(
         updatedAt: date(p.updated_at) ?? createdAt,
         authorId: ghostId,
         importedAuthor: login(p.user),
+        importedAuthorId: githubId(p.user),
         milestoneId: milestoneId.get(count(p.milestone?.number) ?? -1) ?? null,
         labels: { create: [...new Set(names)].map((n) => ({ labelId: labelId.get(n)! })) },
       },

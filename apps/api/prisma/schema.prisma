@@ -106,6 +106,9 @@ model User {
   reactions        Reaction[]
   recoveryCodes    RecoveryCode[]
   loginChallenges  LoginChallenge[]
+
+  // Linked GitHub account (#320).
+  githubIdentity   GithubIdentity?
 }
 
 model PersonalAccessToken {
@@ -377,6 +380,7 @@ model PullRequest {
   updatedAt   DateTime @updatedAt
   // Brought over from GitHub (#289, phase 3), as on Issue: `author` is then the ghost.
   importedAuthor String?
+  importedAuthorId Int?
 
   repo             Repo                         @relation(fields: [repoId], references: [id], onDelete: Cascade)
   author           User                         @relation(fields: [authorId], references: [id])
@@ -653,6 +657,7 @@ model Issue {
   // Brought over from GitHub (#289): the GitHub username of its author, who has no
   // account here; `author` is then the ghost.
   importedAuthor String?
+  importedAuthorId Int?
 
   repo     Repo          @relation(fields: [repoId], references: [id], onDelete: Cascade)
   author   User          @relation("IssueAuthor",   fields: [authorId],   references: [id])
@@ -684,6 +689,7 @@ model IssueComment {
   updatedAt DateTime @updatedAt
   // Brought over from GitHub (#289), as on Issue.
   importedAuthor String?
+  importedAuthorId Int?
 
   issue  Issue @relation(fields: [issueId], references: [id], onDelete: Cascade)
   author User  @relation("IssueCommentAuthor", fields: [authorId], references: [id])
@@ -1009,6 +1015,7 @@ model Release {
   updatedAt    DateTime @updatedAt
   // Brought over from GitHub (#289), as on Issue: `author` is then the ghost.
   importedAuthor String?
+  importedAuthorId Int?
 
   repo   Repo @relation(fields: [repoId], references: [id], onDelete: Cascade)
   author User @relation("ReleaseAuthor", fields: [authorId], references: [id])
@@ -1060,6 +1067,7 @@ model PullRequestComment {
   updatedAt     DateTime    @updatedAt
   // Brought over from GitHub (#289, phase 3), as on Issue.
   importedAuthor String?
+  importedAuthorId Int?
 
   pullRequest   PullRequest @relation(fields: [pullRequestId], references: [id], onDelete: Cascade)
   author        User        @relation("PRCommentAuthor", fields: [authorId], references: [id])
@@ -1494,6 +1502,20 @@ model ProtectedTag {
   repo Repo @relation(fields: [repoId], references: [id], onDelete: Cascade)
 
   @@unique([repoId, pattern])
+}
+// ─── Linked GitHub account (issue #320) ──────────────────────────────────────
+// The GitHub identity a user proved through GitHub's OAuth sign-in. Keyed by
+// GitHub's numeric user id, never the login: logins can be renamed and later
+// taken by someone else. One link per user, one user per GitHub id. No GitHub
+// access token is kept. `login` is for display only and may go stale.
+model GithubIdentity {
+  id        String   @id @default(cuid())
+  userId    String   @unique
+  githubId  Int      @unique
+  login     String
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 }
 
 // ─── Organizations & teams (issue #114) ──────────────────────────────────────────
