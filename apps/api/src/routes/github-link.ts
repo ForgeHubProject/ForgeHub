@@ -1,16 +1,19 @@
 import { randomBytes } from "node:crypto";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
+import { publicBase } from "../email-notify.js";
+import { ghostUser } from "../ghost.js";
 import { prisma } from "../prisma.js";
+import { canRead, repoAccessInclude } from "../repo-access.js";
 
-// Link a GitHub account (#320). Saves GitHub's number id, never the token.
+// Link a GitHub account (#320) and claim the work imported under it (#324).
+// Saves GitHub's number id, never the token.
 
 // ─── Part 1: setup ───────────────────────────────────────────────────────────
 
 const STATE_TTL_MS = 10 * 60_000;
 const pending = new Map<string, { userId: string; redirectUri: string; expiresAt: number }>();
 
-const startBody = z.object({ redirectUri: z.string().url() });
 const finishBody = z.object({ code: z.string().min(1), state: z.string().min(1) });
 
 const NOT_ON = "Linking a GitHub account isn't turned on for this server";
@@ -20,7 +23,7 @@ type Link = { githubId: number; login: string; createdAt: Date };
 
 // ─── Part 2: helpers ─────────────────────────────────────────────────────────
 
-function oauthConfig() {
+export function oauthConfig() {
   const clientId = process.env["FORGEHUB_GITHUB_CLIENT_ID"]?.trim();
   const clientSecret = process.env["FORGEHUB_GITHUB_CLIENT_SECRET"]?.trim();
   return clientId && clientSecret ? { clientId, clientSecret } : null;
@@ -28,11 +31,6 @@ function oauthConfig() {
 
 function publicLink(link: Link) {
   return { githubId: link.githubId, login: link.login, linkedAt: link.createdAt.toISOString() };
-}
-
-function isAllowedRedirect(uri: string) {
-  const url = new URL(uri);
-  return /^https?:$/.test(url.protocol) && url.pathname === "/settings/github" && !url.search && !url.hash;
 }
 
 // ─── Part 3: one-time state ──────────────────────────────────────────────────
@@ -96,23 +94,71 @@ async function saveLink(userId: string, gh: { id: number; login: string }) {
   }
 }
 
-// ─── Part 5: routes ──────────────────────────────────────────────────────────
+// ─── Part 5: claiming imported work (#324) ───────────────────────────────────
+
+/** What was imported under `githubId` and the ghost still holds, in repositories `userId` can read. */
+async function claimable(userId: string, githubId: number) {
+  const ghost = await ghostUser();
+  if (!ghost) return null; // a person holds the name "ghost", so nothing was imported
+  // `importedAuthor` still set: shown as imported, so nobody has claimed it.
+  const mine = { importedAuthorId: githubId, authorId: ghost.id, importedAuthor: { not: null } };
+  const repos = await prisma.repo.findMany({
+    where: {
+      OR: [
+        { issues: { some: { OR: [mine, { comments: { some: mine } }] } } },
+        { pullRequests: { some: { OR: [mine, { comments: { some: mine } }] } } },
+        { releases: { some: mine } },
+      ],
+    },
+    include: repoAccessInclude,
+  });
+  const repoId = { in: repos.filter((r) => canRead(r, userId)).map((r) => r.id) };
+  const select = { id: true, updatedAt: true } as const;
+  const [issues, issueComments, pulls, pullComments, releases] = await Promise.all([
+    prisma.issue.findMany({ where: { ...mine, repoId }, select }),
+    prisma.issueComment.findMany({ where: { ...mine, issue: { repoId } }, select }),
+    prisma.pullRequest.findMany({ where: { ...mine, repoId }, select }),
+    prisma.pullRequestComment.findMany({ where: { ...mine, pullRequest: { repoId } }, select }),
+    prisma.release.findMany({ where: { ...mine, repoId }, select }),
+  ]);
+  return { issues, issueComments, pulls, pullComments, releases };
+}
+
+async function claim(userId: string, githubId: number) {
+  const rows = await claimable(userId, githubId);
+  if (!rows) return 0;
+  // Each row keeps its updatedAt: claiming isn't an edit (as on account deletion, #258).
+  const to = (r: { id: string; updatedAt: Date }) =>
+    ({ where: { id: r.id }, data: { authorId: userId, importedAuthor: null, updatedAt: r.updatedAt } });
+  const ops = [
+    ...rows.issues.map((r) => prisma.issue.update(to(r))),
+    ...rows.issueComments.map((r) => prisma.issueComment.update(to(r))),
+    ...rows.pulls.map((r) => prisma.pullRequest.update(to(r))),
+    ...rows.pullComments.map((r) => prisma.pullRequestComment.update(to(r))),
+    ...rows.releases.map((r) => prisma.release.update(to(r))),
+  ];
+  await prisma.$transaction(ops);
+  return ops.length;
+}
+
+// ─── Part 6: routes ──────────────────────────────────────────────────────────
 
 async function handleStatus(request: FastifyRequest) {
-  const link = await prisma.githubIdentity.findUnique({ where: { userId: request.user.sub } });
-  return { enabled: oauthConfig() !== null, link: link ? publicLink(link) : null };
+  const userId = request.user.sub;
+  const link = await prisma.githubIdentity.findUnique({ where: { userId } });
+  return {
+    enabled: oauthConfig() !== null,
+    link: link ? publicLink(link) : null,
+    claimable: link ? Object.values((await claimable(userId, link.githubId)) ?? {}).flat().length : 0,
+  };
 }
 
 async function handleStart(request: FastifyRequest, reply: FastifyReply) {
   const cfg = oauthConfig();
   if (!cfg) return reply.status(503).send({ error: NOT_ON });
 
-  const parsed = startBody.safeParse(request.body);
-  if (!parsed.success || !isAllowedRedirect(parsed.data.redirectUri)) {
-    return reply.status(400).send({ error: "Invalid redirect URI" });
-  }
-
-  const { redirectUri } = parsed.data;
+  // Fixed here, never taken from the browser: GitHub must send the code back to us.
+  const redirectUri = `${publicBase()}/settings/github`;
   const state = newState(request.user.sub, redirectUri);
   const params = new URLSearchParams({ client_id: cfg.clientId, redirect_uri: redirectUri, state, allow_signup: "false" });
   return { url: `https://github.com/login/oauth/authorize?${params}` };
@@ -141,10 +187,18 @@ async function handleUnlink(request: FastifyRequest, reply: FastifyReply) {
   return reply.status(204).send();
 }
 
+async function handleClaim(request: FastifyRequest, reply: FastifyReply) {
+  const userId = request.user.sub;
+  const link = await prisma.githubIdentity.findUnique({ where: { userId } });
+  if (!link) return reply.status(409).send({ error: "Link your GitHub account first" });
+  return { claimed: await claim(userId, link.githubId) };
+}
+
 export async function githubLinkRoutes(app: FastifyInstance) {
   const guard = { preHandler: [app.authenticate, app.requireScope("admin")] };
   app.get("/user/github", guard, handleStatus);
   app.post("/user/github/start", guard, handleStart);
   app.post("/user/github/finish", guard, handleFinish);
   app.delete("/user/github", guard, handleUnlink);
+  app.post("/user/github/claim", guard, handleClaim);
 }

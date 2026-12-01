@@ -58,6 +58,14 @@ describe("GET /server/info", () => {
     expect(bare.json().build).toEqual({ version: null, revision: null });
   });
 
+  it("says whether linking a GitHub account is on: only with both OAuth settings", async () => {
+    vi.stubEnv("FORGEHUB_GITHUB_CLIENT_ID", "client-id");
+    expect((await app.inject({ method: "GET", url: "/server/info" })).json().githubLink).toBe(false);
+    vi.stubEnv("FORGEHUB_GITHUB_CLIENT_SECRET", "client-secret");
+    expect((await app.inject({ method: "GET", url: "/server/info" })).json().githubLink).toBe(true);
+    vi.unstubAllEnvs();
+  });
+
   it("exposes registration mode, defaulting to open", async () => {
     const open = await app.inject({ method: "GET", url: "/server/info" });
     expect(open.json().registration).toBe("open");

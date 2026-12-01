@@ -1,5 +1,6 @@
+import { useEffect, useState } from "react";
 import { Link, NavLink } from "react-router-dom";
-import { avatarSrc } from "../api";
+import { avatarSrc, getServerInfo } from "../api";
 import type { User } from "../types";
 import { Avatar, Button, cx } from "../ui";
 import { Footer } from "./Footer";
@@ -42,11 +43,20 @@ export const SETTINGS_NAV: Array<{ group?: string; items: Array<{ to: string; la
   },
 ];
 
+/** The sidebar, without "GitHub account" unless the server has linking on (#324). */
+export function settingsNav(githubLink: boolean) {
+  return SETTINGS_NAV.map((s) => ({ ...s, items: s.items.filter((i) => githubLink || i.to !== "/settings/github") }));
+}
+
 /**
  * The frame every settings page sits in (#258): who you are at the top, the
  * sidebar on the left, the page on the right.
  */
 export function SettingsLayout({ token, user, onLogout, children }: { token: string; user: User; onLogout: () => void; children: React.ReactNode }) {
+  const [githubLink, setGithubLink] = useState(false);
+  useEffect(() => {
+    getServerInfo().then((info) => setGithubLink(info.githubLink === true)).catch(() => {});
+  }, []);
   return (
     <div className="flex min-h-screen flex-col bg-fh-canvas">
       <Header user={user} onLogout={onLogout} token={token} />
@@ -65,7 +75,7 @@ export function SettingsLayout({ token, user, onLogout, children }: { token: str
         </div>
         <div className="flex flex-col gap-6 md:flex-row">
           <nav aria-label="Settings" className="w-full flex-shrink-0 md:w-64">
-            {SETTINGS_NAV.map((section, i) => (
+            {settingsNav(githubLink).map((section, i) => (
               <div key={section.group ?? i} className={cx(i > 0 && "mt-3 border-t border-fh-border-muted pt-3")}>
                 {section.group && <p className="mb-1 px-3 text-fh-xs font-semibold text-fh-fg-muted">{section.group}</p>}
                 <ul>

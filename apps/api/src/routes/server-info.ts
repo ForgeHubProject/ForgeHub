@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import type { FastifyInstance } from "fastify";
 import { sshHostKeyPath } from "../git-storage.js";
+import { oauthConfig } from "./github-link.js";
 import { registrationMode } from "../registration.js";
 import { sshClientConfig } from "../ssh/config.js";
 import { fingerprintFromRaw, parsePublicKey } from "../ssh/keys.js";
@@ -86,6 +87,8 @@ export async function serverInfoRoutes(app: FastifyInstance) {
       sshFingerprint: sshFingerprints[0]?.fingerprint ?? null,
       sshFingerprints,
       registration: registrationMode(),
+      // Whether "Link GitHub account" is on (#320), so the settings menu can hide it.
+      githubLink: oauthConfig() !== null,
       build: buildInfo(),
     };
   });
