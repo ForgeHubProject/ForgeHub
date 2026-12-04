@@ -1265,6 +1265,12 @@ export type BlobMeta = {
   /** git's test: a NUL in the first 8000 bytes. A text file a renderer draws also gets Code and Blame. */
   binary: boolean;
   format: { ext: string; handlerId: string; semanticDiffs: boolean } | null;
+  /**
+   * Set when the file is stored with Git LFS (#305): `size` and `binary` are
+   * then the object's. `stored` is false when the object isn't on the server
+   * (never uploaded), and there is nothing to show but the pointer.
+   */
+  lfs?: { oid: string; size: number; stored: boolean } | null;
 };
 
 export async function getBlobMeta(token: string | null, handle: string, repoName: string, ref: string, path: string): Promise<BlobMeta> {

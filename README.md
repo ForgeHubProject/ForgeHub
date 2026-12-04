@@ -368,10 +368,11 @@ Repositories can keep large files (models, PSDs, audio) in [Git LFS](https://git
 - **Access** is a clone's for downloads and a push's for uploads: public repositories download without signing in, and an upload needs write access (and `repo:write` on a token).
 - **Links.** Each object in a batch answer travels on its own signed link: one repository, one object, one direction, for an hour. A slow upload of a large file can outlive the session that started it.
 - **Storage.** Objects are stored once per server, by content, at `<GIT_STORAGE_ROOT>-lfs/<oid[0:2]>/<oid[2:4]>/<oid>`, after their SHA-256 and size are checked. A repository can download only the objects it links: an upload is asked for again even when the server already holds the bytes for another repository, so knowing a file's hash is never enough to read it.
+- **On the web** a file stored with Git LFS is its object, not its pointer: the file page (labelled "Stored with Git LFS"), raw downloads, format diffs in commits and pull requests, previews, conversions, the formats bar and entity search all read the object. A pointer whose object this repository doesn't have is shown as missing, never as another repository's copy. With `FORGEHUB_LFS=off`, pointers are plain files again.
 - **Settings.** `FORGEHUB_LFS` (`on` by default, or `off`) and `FORGEHUB_LFS_MAX_OBJECT_BYTES` (2 GiB by default, as on GitHub's free plan); see `.env.example`.
 - **Behind a proxy**, the `/git/` location needs what the bundled nginx files give it: no request size limit (`client_max_body_size 0`), no request or response buffering, and the client's `Host` passed through (object links are built from `PUBLIC_URL`, or from the address the request came in on).
 
-Not yet: git-lfs over SSH remotes (`git-lfs-authenticate`), reading LFS files on the web (file views and format diffs still see the pointer), forks sharing their parent's objects, storage caps, and file locking. Each is a later step of #305.
+Not yet: git-lfs over SSH remotes (`git-lfs-authenticate`), forks sharing their parent's objects, storage caps, and file locking. Each is a later step of #305. Editing or uploading a file stored with Git LFS on the web isn't offered, and downloaded archives (zip, tar) hold pointers.
 
 ### Git over SSH (issue #116)
 

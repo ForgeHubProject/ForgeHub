@@ -1,6 +1,30 @@
 import type { FastifyInstance } from "fastify";
 import { canRead, resolveRepo } from "../repo-access.js";
 import { defaultBranch, getCommit, getCommitDiff, listCommits, listTree, readFileAtBranch } from "../git-utils.js";
+import { readStatBytes, statFile } from "../lfs/files.js";
+
+type LfsFacts = { oid: string; size: number; stored: boolean };
+type FileText = { content: string; lfs: LfsFacts | null } | { tooLarge: number } | null;
+
+/**
+ * A file's text at `ref`, or null when there is none. A file kept in Git LFS
+ * is its object's text when this server has the object (#305); without it, the
+ * pointer, with `lfs.stored` false so a reader can tell.
+ */
+async function fileText(repo: { id: string; storageKey: string }, ref: string, filePath: string): Promise<FileText> {
+  const stat = await statFile(repo, ref, filePath);
+  if (stat.kind === "blob" && stat.lfs) {
+    const read = await readStatBytes(repo, stat);
+    if (read.kind === "too-large") return { tooLarge: read.size };
+    if (read.kind !== "ok") return null;
+    // Trimmed, as git() trims every other file's text.
+    return { content: read.buf.toString("utf8").trim(), lfs: { oid: stat.oid, size: stat.size, stored: true } };
+  }
+  const content = await readFileAtBranch(repo.storageKey, ref, filePath);
+  if (content === null) return null;
+  const lfs = stat.kind === "lfs-missing" ? { oid: stat.oid, size: stat.size, stored: false } : null;
+  return { content, lfs };
+}
 
 // Checked in priority order: prefer .md > .txt > .rst > .adoc > bare README
 const README_NAMES = ["readme.md", "readme.txt", "readme.rst", "readme.adoc", "readme"];
@@ -154,9 +178,10 @@ export async function commitRoutes(app: FastifyInstance) {
     if (!repo.storageKey || !filePath) return reply.status(404).send({ error: "Missing path" });
 
     const ref = refQ ?? await defaultBranch(repo.storageKey);
-    const content = await readFileAtBranch(repo.storageKey, ref, filePath);
-    if (content === null) return reply.status(404).send({ error: "File not found" });
-    return { path: filePath, ref, content, encoding: "utf-8" };
+    const text = await fileText({ id: repo.id, storageKey: repo.storageKey }, ref, filePath);
+    if (text === null) return reply.status(404).send({ error: "File not found" });
+    if ("tooLarge" in text) return reply.status(413).send({ error: "File too large to show", path: filePath, size: text.tooLarge });
+    return { path: filePath, ref, content: text.content, encoding: "utf-8", ...(text.lfs ? { lfs: text.lfs } : {}) };
   });
 
   // GET /repos/:handle/:name/blob/:ref/*  (path-param variant, returns raw text/plain)
@@ -168,8 +193,9 @@ export async function commitRoutes(app: FastifyInstance) {
     if (!repo || !canRead(repo, userId)) return reply.status(404).send({ error: "Not found" });
     if (!repo.storageKey || !filePath) return reply.status(404).send({ error: "Missing path" });
 
-    const content = await readFileAtBranch(repo.storageKey, ref, filePath);
-    if (content === null) return reply.status(404).send({ error: "File not found" });
-    return reply.type("text/plain").send(content);
+    const text = await fileText({ id: repo.id, storageKey: repo.storageKey }, ref, filePath);
+    if (text === null) return reply.status(404).send({ error: "File not found" });
+    if ("tooLarge" in text) return reply.status(413).send({ error: "File too large to show", path: filePath, size: text.tooLarge });
+    return reply.type("text/plain").send(text.content);
   });
 }
