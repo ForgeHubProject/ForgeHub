@@ -4,7 +4,9 @@ import type { ReadableStream as WebReadableStream } from "node:stream/web";
 import type { FastifyInstance } from "fastify";
 import type { GithubIssueImport, Prisma } from "@prisma/client";
 import { buildAssetStorageKey, removeAsset, writeAssetStream } from "./git-storage.js";
-import { fetchPullHeads, githubToken, parseGithubRepo } from "./github-import.js";
+import {
+  dropImportToken, fetchPullHeads, githubFetch, githubToken, ImportError, importTokenFor, parseGithubRepo, privateRefusal,
+} from "./github-import.js";
 import { git } from "./git-utils.js";
 import { ghostUser } from "./ghost.js";
 import { prisma } from "./prisma.js";
@@ -28,6 +30,10 @@ import { sanitizeAssetName } from "./routes/releases.js";
  *
  * Authors have no account here: what they wrote belongs to the ghost, with their
  * GitHub username and number id kept beside it (`importedAuthor`, `importedAuthorId`).
+ *
+ * Every request carries the person's token when they gave one, never the server's then (#319).
+ * Each run first asks GitHub whether the repository is still public: one that went private
+ * stops it, unless it's read with the person's token into a repository private here.
  */
 
 export const PER_PAGE = 100;
@@ -50,19 +56,12 @@ export class GithubRateLimited extends Error {
 /** GitHub couldn't be asked, or said no: the message is shown to the repository's admins. */
 export class GithubFailed extends Error {}
 
-/** A GET to GitHub's API, with the server's token when it has one. */
-export async function githubGet(path: string): Promise<unknown> {
-  const token = githubToken();
+/** A GET to GitHub's API: with the person's token when they gave one (#319), else the server's when it has one. */
+export async function githubGet(path: string, own: string | null = null): Promise<unknown> {
+  const token = own ?? githubToken();
   let res: Response;
   try {
-    res = await fetch(`https://api.github.com${path}`, {
-      headers: {
-        Accept: "application/vnd.github+json",
-        "User-Agent": "ForgeHub",
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      },
-      signal: AbortSignal.timeout(30_000),
-    });
+    res = await githubFetch(path, token, 30_000);
   } catch {
     throw new GithubFailed("Could not reach GitHub");
   }
@@ -74,6 +73,11 @@ export async function githubGet(path: string): Promise<unknown> {
     // GitHub's secondary limits say how long to wait instead.
     const retryAfter = Number(res.headers.get("retry-after"));
     if (retryAfter > 0) throw new GithubRateLimited(new Date(Date.now() + retryAfter * 1000));
+  }
+  // Retrying can't help a refused token, or one that can't read the repository: the job stops at once and asks for another.
+  if (res.status === 401 && own) throw new ImportError(400, "GitHub refused the token given for this import. Retry and give a new one.");
+  if ((res.status === 403 || res.status === 404) && own) {
+    throw new ImportError(400, `The token given for this import can't read it (GitHub answered ${res.status}). Retry with one that has read access to Contents, Metadata, Issues and Pull requests.`);
   }
   if (res.status === 401 && token) throw new GithubFailed("GitHub refused this server's token");
   if (!res.ok) throw new GithubFailed(`GitHub answered ${res.status}`);
@@ -134,19 +138,20 @@ function advance(
   });
 }
 
-/** One page of the job's current stage, written with the cursor in one transaction. */
+/** One page of the job's current stage, written with the cursor in one transaction; `token` is the person's, if any (#319). */
 export async function importStep(
   job: GithubIssueImport,
   source: { owner: string; name: string },
   ghostId: string,
   fetchHeads: typeof fetchPullHeads = fetchPullHeads,
+  token: string | null = null,
 ): Promise<void> {
   const repoId = job.repoId;
   const at = `/repos/${source.owner}/${source.name}`;
   const page = `per_page=${PAGE_SIZE[job.stage as Exclude<Stage, "done">] ?? PER_PAGE}&page=${job.page}`;
 
   if (job.stage === "labels") {
-    const items = list<GhLabel>(await githubGet(`${at}/labels?${page}`));
+    const items = list<GhLabel>(await githubGet(`${at}/labels?${page}`, token));
     const ops = items.flatMap((l) => {
       const name = text(l.name, 50);
       const color = typeof l.color === "string" && /^[0-9a-fA-F]{6}$/.test(l.color) ? l.color.toLowerCase() : "ededed";
@@ -160,7 +165,7 @@ export async function importStep(
   }
 
   if (job.stage === "milestones") {
-    const items = list<GhMilestone>(await githubGet(`${at}/milestones?state=all&${page}`));
+    const items = list<GhMilestone>(await githubGet(`${at}/milestones?state=all&${page}`, token));
     const taken = new Set(
       (await prisma.milestone.findMany({ where: { repoId }, select: { title: true } })).map((m) => m.title),
     );
@@ -189,8 +194,8 @@ export async function importStep(
 
   if (job.stage === "issues") {
     // GitHub's issues listing has its pull requests in it too: they keep their numbers free.
-    const items = list<GhIssue>(await githubGet(`${at}/issues?state=all&sort=created&direction=asc&${page}`));
-    if (job.page === 1) await reserveNumbers(repoId, at);
+    const items = list<GhIssue>(await githubGet(`${at}/issues?state=all&sort=created&direction=asc&${page}`, token));
+    if (job.page === 1) await reserveNumbers(repoId, at, token);
     const issues = items.filter((i) => i.pull_request == null && count(i.number) && text(i.title, 1));
     const numbers = issues.map((i) => count(i.number)!);
     const [labels, milestones, existing, pulls] = await Promise.all([
@@ -240,14 +245,14 @@ export async function importStep(
   }
 
   if (job.stage === "pulls") {
-    await importPulls(job, source, ghostId, `${at}/pulls?state=all&sort=created&direction=asc&${page}`, fetchHeads);
+    await importPulls(job, source, ghostId, `${at}/pulls?state=all&sort=created&direction=asc&${page}`, fetchHeads, token);
     return;
   }
 
   if (job.stage === "comments") {
     // One listing for the whole repository, issues' and pull requests' conversations
     // alike: far fewer requests than one per issue.
-    const items = list<GhComment>(await githubGet(`${at}/issues/comments?sort=created&direction=asc&${page}`));
+    const items = list<GhComment>(await githubGet(`${at}/issues/comments?sort=created&direction=asc&${page}`, token));
     const numbers = [...new Set(items.map((c) => issueNumberFromUrl(c.issue_url)).filter((n): n is number => n !== null))];
     const [issues, pulls] = await Promise.all([
       prisma.issue.findMany({ where: { repoId, number: { in: numbers } }, select: { id: true, number: true } }),
@@ -276,10 +281,10 @@ export async function importStep(
     return;
   }
 
-  if (job.stage === "releases") await importReleases(job, source, ghostId, `${at}/releases?${page}`);
+  if (job.stage === "releases") await importReleases(job, ghostId, `${at}/releases?${page}`, token);
 }
 
-type GhAsset = { name?: unknown; size?: unknown; content_type?: unknown; browser_download_url?: unknown };
+type GhAsset = { name?: unknown; size?: unknown; content_type?: unknown; browser_download_url?: unknown; url?: unknown };
 type GhRelease = {
   tag_name?: unknown; name?: unknown; body?: unknown; draft?: unknown; prerelease?: unknown;
   author?: GhUser; created_at?: unknown; published_at?: unknown; assets?: unknown;
@@ -290,21 +295,47 @@ export function maxAssetBytes(): number {
   return Number(process.env["RELEASE_ASSET_MAX_BYTES"] ?? 100 * 1024 * 1024);
 }
 
+/** GitHub's own hosts for release files. */
+const fileHost = (host: string) => host === "github.com" || host.endsWith(".githubusercontent.com");
+
+/** A release file's address in GitHub's API: `https://api.github.com/repos/<owner>/<name>/releases/assets/<id>`. */
+const API_ASSET = /^\/repos\/[^/]+\/[^/]+\/releases\/assets\/\d+$/;
+
 /**
  * A release file's bytes, from GitHub's own download hosts only, streamed to storage.
  * Throws GithubFailed when GitHub won't give it, or it's bigger than `max` after all.
+ *
+ * With the person's token (#319), `url` is the file's address in GitHub's API: a private
+ * repository's files have no public link. The token goes to api.github.com only; the signed
+ * link it answers with, on another host, is fetched without it.
  */
-export async function downloadAsset(url: unknown, key: string, max: number): Promise<number> {
+export async function downloadAsset(url: unknown, key: string, max: number, token: string | null = null): Promise<number> {
   const from = typeof url === "string" ? new URL(url) : null;
-  if (!from || from.protocol !== "https:" || from.hostname !== "github.com") throw new GithubFailed("GitHub sent an unexpected file link");
+  const expected = token
+    ? from?.hostname === "api.github.com" && API_ASSET.test(from.pathname) && !from.search
+    : from?.hostname === "github.com";
+  if (!from || from.protocol !== "https:" || !expected) throw new GithubFailed("GitHub sent an unexpected file link");
+  const signal = AbortSignal.timeout(10 * 60_000);
   let res: Response;
   try {
-    res = await fetch(from, { headers: { "User-Agent": "ForgeHub" }, redirect: "follow", signal: AbortSignal.timeout(10 * 60_000) });
-  } catch {
-    throw new GithubFailed("Could not download a release file from GitHub");
+    res = token
+      ? await fetch(from, {
+        headers: { Accept: "application/octet-stream", Authorization: `Bearer ${token}`, "User-Agent": "ForgeHub" },
+        redirect: "manual",
+        signal,
+      })
+      : await fetch(from, { headers: { "User-Agent": "ForgeHub" }, redirect: "follow", signal });
+    const location = token && res.status >= 300 && res.status < 400 ? res.headers.get("location") : null;
+    if (location) {
+      const signed = new URL(location, from);
+      if (signed.protocol !== "https:" || !fileHost(signed.hostname)) throw new GithubFailed("GitHub sent a release file from an unexpected host");
+      res = await fetch(signed, { headers: { "User-Agent": "ForgeHub" }, redirect: "follow", signal });
+    }
+  } catch (err) {
+    throw err instanceof GithubFailed ? err : new GithubFailed("Could not download a release file from GitHub");
   }
   const landed = new URL(res.url || from.href).hostname;
-  if (landed !== "github.com" && !landed.endsWith(".githubusercontent.com")) throw new GithubFailed("GitHub sent a release file from an unexpected host");
+  if (!fileHost(landed) && !(token && landed === "api.github.com")) throw new GithubFailed("GitHub sent a release file from an unexpected host");
   if (!res.ok || !res.body) throw new GithubFailed(`GitHub answered ${res.status} for a release file`);
   let seen = 0;
   const cap = new Transform({
@@ -327,9 +358,9 @@ export async function downloadAsset(url: unknown, key: string, max: number): Pro
  * and the release's notes say so. A release already here (a page done before a restart)
  * is skipped; drafts aren't listed without the owner's token anyway.
  */
-async function importReleases(job: GithubIssueImport, source: { owner: string; name: string }, ghostId: string, url: string): Promise<void> {
+async function importReleases(job: GithubIssueImport, ghostId: string, url: string, token: string | null): Promise<void> {
   const repoId = job.repoId;
-  const items = list<GhRelease>(await githubGet(url));
+  const items = list<GhRelease>(await githubGet(url, token));
   const repo = await prisma.repo.findUniqueOrThrow({ where: { id: repoId }, select: { storageKey: true } });
   const tags = items.map((r) => text(r.tag_name, 255)).filter((t): t is string => !!t);
   const existing = new Set((await prisma.release.findMany({ where: { repoId, tagName: { in: tags } }, select: { tagName: true } })).map((r) => r.tagName));
@@ -356,7 +387,7 @@ async function importReleases(job: GithubIssueImport, source: { owner: string; n
         names.add(name);
         const storageKey = buildAssetStorageKey(repo.storageKey ?? repoId, id, name);
         stored.push(storageKey);
-        const written = await downloadAsset(a.browser_download_url, storageKey, max);
+        const written = await downloadAsset(token ? a.url : a.browser_download_url, storageKey, max, token);
         assets.push({
           name, size: written, storageKey,
           contentType: text(a.content_type, 255) ?? "application/octet-stream",
@@ -439,19 +470,19 @@ async function forkBranch(storageKey: string, owner: string, number: number, ref
  */
 async function importPulls(
   job: GithubIssueImport, source: { owner: string; name: string }, ghostId: string, url: string,
-  fetchHeads: typeof fetchPullHeads,
+  fetchHeads: typeof fetchPullHeads, token: string | null,
 ): Promise<void> {
   const repoId = job.repoId;
   const { storageKey } = await prisma.repo.findUniqueOrThrow({ where: { id: repoId }, select: { storageKey: true } });
   if (!storageKey) throw new GithubFailed("This repository has no git storage");
   if (job.page === 1) {
     try {
-      await fetchHeads(storageKey, source);
+      await fetchHeads(storageKey, source, token);
     } catch {
       throw new GithubFailed("Could not fetch the pull requests' commits from GitHub");
     }
   }
-  const items = list<GhPull>(await githubGet(url)).filter((p) => count(p.number) && text(p.title, 1));
+  const items = list<GhPull>(await githubGet(url, token)).filter((p) => count(p.number) && text(p.title, 1));
   const numbers = items.map((p) => count(p.number)!);
   const [labels, milestones, issues, pulls] = await Promise.all([
     prisma.label.findMany({ where: { repoId }, select: { id: true, name: true } }),
@@ -527,8 +558,8 @@ async function importPulls(
 }
 
 /** Raise the counter past GitHub's newest issue or pull request before the first issue lands. */
-async function reserveNumbers(repoId: string, at: string): Promise<void> {
-  const newest = list<GhIssue>(await githubGet(`${at}/issues?state=all&sort=created&direction=desc&per_page=1`));
+async function reserveNumbers(repoId: string, at: string, token: string | null): Promise<void> {
+  const newest = list<GhIssue>(await githubGet(`${at}/issues?state=all&sort=created&direction=desc&per_page=1`, token));
   const highest = count(newest[0]?.number);
   if (highest) await prisma.repo.updateMany({ where: { id: repoId, lastNumber: { lt: highest } }, data: { lastNumber: highest } });
 }
@@ -555,26 +586,55 @@ function resumeAt(app: FastifyInstance, repoId: string, at: Date): void {
   }, ms).unref();
 }
 
-/** Steps until done, paused, stopped, or the repository is gone. Never throws. */
+/**
+ * Steps until done, paused, stopped, or the repository is gone. Never throws. Finished or
+ * stopped, the person's token is deleted; a pause keeps it (#319).
+ *
+ * Before the first step, and before every step into a repository that is public here, GitHub
+ * is asked whether the source is private now: nothing private is copied into a public repository.
+ */
 export async function runIssueImport(app: FastifyInstance, repoId: string, pause: (ms: number) => Promise<unknown> = sleep): Promise<void> {
   let failures = 0;
+  /** GitHub's answer on whether the source is private; null: ask again before the next step (#319). */
+  let sourcePrivate: boolean | null = null;
+  let token: string | null = null;
+  const stop = async (error: string) => {
+    await prisma.githubIssueImport.updateMany({ where: { repoId }, data: { error } });
+    await dropImportToken(repoId);
+  };
   try {
     const ghost = await ghostUser();
     for (;;) {
-      const job = await prisma.githubIssueImport.findUnique({ where: { repoId }, include: { repo: { select: { importSource: true } } } });
-      if (!job || job.stage === "done" || job.error) return;
+      const job = await prisma.githubIssueImport.findUnique({ where: { repoId }, include: { repo: { select: { importSource: true, visibility: true } } } });
+      if (!job || job.stage === "done" || job.error) {
+        if (job) await dropImportToken(repoId);
+        return;
+      }
       if (job.waitUntil && job.waitUntil > new Date()) {
         resumeAt(app, repoId, job.waitUntil);
         return;
       }
       const source = job.repo.importSource ? parseGithubRepo(job.repo.importSource) : null;
       if (!source || !ghost) {
-        const error = ghost ? "This repository has no GitHub source to import from." : "The username ghost belongs to someone; it's needed for imported authors.";
-        await prisma.githubIssueImport.updateMany({ where: { repoId }, data: { error } });
+        await stop(ghost ? "This repository has no GitHub source to import from." : "The username ghost belongs to someone; it's needed for imported authors.");
         return;
       }
       try {
-        await importStep(job, source, ghost.id);
+        // Only the person's token reading into a repository private here can't leak anything:
+        // otherwise GitHub is asked again before every step, against this step's visibility.
+        if (!(token && job.repo.visibility === "PRIVATE")) sourcePrivate = null;
+        if (sourcePrivate === null) {
+          token = await importTokenFor(repoId);
+          const now = (await githubGet(`/repos/${source.owner}/${source.name}`, token)) as { private?: unknown } | null;
+          if (typeof now?.private !== "boolean") throw new GithubFailed("GitHub sent an unexpected answer");
+          sourcePrivate = now.private;
+        }
+        const refusal = privateRefusal({ ...source, private: sourcePrivate }, token, job.repo.visibility);
+        if (refusal) {
+          await stop(refusal.message);
+          return;
+        }
+        await importStep(job, source, ghost.id, fetchPullHeads, token);
         failures = 0;
       } catch (err) {
         if (err instanceof GithubRateLimited) {
@@ -582,11 +642,15 @@ export async function runIssueImport(app: FastifyInstance, repoId: string, pause
           resumeAt(app, repoId, err.resetAt);
           return;
         }
+        // The person's token can't be read any more, or GitHub refused it: they give it again.
+        if (err instanceof ImportError) {
+          await stop(err.message);
+          return;
+        }
         failures += 1;
         app.log.warn({ err }, `importing issues from github.com/${source.owner}/${source.name}: attempt ${failures} failed`);
         if (failures >= 3) {
-          const error = err instanceof GithubFailed ? `${err.message}. Try again later.` : "Something went wrong while bringing the issues over.";
-          await prisma.githubIssueImport.updateMany({ where: { repoId }, data: { error } });
+          await stop(err instanceof GithubFailed ? `${err.message}. Try again later.` : "Something went wrong while bringing the issues over.");
           return;
         }
         await pause(5_000 * failures * failures);
@@ -608,8 +672,9 @@ export async function resumeIssueImports(app: FastifyInstance): Promise<number> 
   return jobs.length;
 }
 
-/** After the git history is in: start the issue import if the person asked for one. */
+/** After the git history is in: start the issue import if the person asked for one; else the import is done, and its token goes (#319). */
 export async function startIssueImportIfAsked(app: FastifyInstance, repoId: string): Promise<void> {
   const repo = await prisma.repo.findUnique({ where: { id: repoId }, select: { importStatus: true, issueImport: { select: { stage: true } } } });
   if (repo && repo.importStatus === null && repo.issueImport) startIssueImport(app, repoId);
+  else if (repo && repo.importStatus === null) await dropImportToken(repoId);
 }

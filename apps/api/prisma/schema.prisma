@@ -190,6 +190,7 @@ model Repo {
   redirects           RepoRedirect[]
   pendingTransfer     RepoTransfer?
   issueImport         GithubIssueImport?
+  importToken         GithubImportToken?
   refUpdates          RefUpdate[]
   attachments         Attachment[]
 
@@ -587,6 +588,17 @@ model GithubIssueImport {
   error     String?
   createdAt DateTime  @default(now())
   updatedAt DateTime  @updatedAt
+
+  repo Repo @relation(fields: [repoId], references: [id], onDelete: Cascade)
+}
+
+// The GitHub token a person gave for a repository's import (#319), kept only
+// while the import is under way: deleted when it ends or stops, and with the repository.
+model GithubImportToken {
+  repoId    String   @id
+  // AES-256-GCM under its own key from JWT_SECRET (github-import.ts).
+  token     String
+  createdAt DateTime @default(now())
 
   repo Repo @relation(fields: [repoId], references: [id], onDelete: Cascade)
 }

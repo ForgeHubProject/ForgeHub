@@ -29,18 +29,25 @@ import type { FastifyInstance } from "fastify";
 import { prisma } from "../prisma.js";
 import { createBareRepo, removeBareRepo } from "../git-storage.js";
 import { runImportQueue } from "../github-import-queue.js";
+import { decryptSecret } from "../two-factor.js";
 import { authHeader, createTestServer } from "./helpers/server.js";
 
 const ADA = "user-ada";
+const BOB = "user-bob";
+// A person's own GitHub token (#319), and the server's, which must never stand in for it.
+const TOKEN = "ghp_PersonsOwnToken0123456789abcdefABCD";
+const SERVER_TOKEN = "ghp_ServerToken0123456789abcdefABCDEF";
 
 describe("GitHub organization import routes (#308)", () => {
   let app: FastifyInstance;
   let ada: string;
+  let bob: string;
   const fetchMock = vi.fn();
 
   beforeAll(async () => {
     app = await createTestServer();
     ada = await authHeader(app, ADA);
+    bob = await authHeader(app, BOB);
   });
   afterAll(async () => {
     await app.close();
@@ -66,8 +73,13 @@ describe("GitHub organization import routes (#308)", () => {
   function github(status: number, body: unknown) {
     fetchMock.mockResolvedValueOnce(new Response(JSON.stringify(body), { status }));
   }
-  const lookup = (login: string, token: string | null = ada) =>
-    app.inject({ method: "GET", url: `/import/github/orgs/${login}`, headers: token ? { authorization: token } : {} });
+  const lookup = (login: string, token: string | null = ada, githubToken?: string) =>
+    app.inject({
+      method: "GET", url: `/import/github/orgs/${login}`,
+      headers: { ...(token && { authorization: token }), ...(githubToken !== undefined && { "x-github-token": githubToken }) },
+    });
+  /** The URL and Authorization header of each request made to GitHub. */
+  const requests = () => fetchMock.mock.calls.map(([url, init]) => [String(url), (init as { headers: Record<string, string> }).headers.Authorization]);
   const start = (payload: Record<string, unknown>, login = "pallets", token: string | null = ada) =>
     app.inject({ method: "POST", url: `/import/github/orgs/${login}`, payload, headers: token ? { authorization: token } : {} });
   const intoNew = { create: true, handle: "pallets", displayName: "Pallets", description: "Python projects" };
@@ -92,7 +104,66 @@ describe("GitHub organization import routes (#308)", () => {
       expect(res.json()).toEqual({
         login: "pallets", displayName: "Pallets", description: null, truncated: false, maxSizeKb: 1024 * 1024,
         website: null, location: null, avatarUrl: null,
-        repos: [{ name: "flask", description: null, sizeKb: 12, fork: false, archived: false }],
+        repos: [{ name: "flask", description: null, sizeKb: 12, fork: false, archived: false, private: false }],
+      });
+      expect(requests()[1]![0]).toContain("type=public");
+    });
+
+    it("without the person's token: a private repository the server's token sees is never offered", async () => {
+      vi.stubEnv("FORGEHUB_GITHUB_TOKEN", SERVER_TOKEN);
+      github(200, { login: "pallets", name: "Pallets", description: null });
+      github(200, [
+        { name: "flask", private: false, size: 12 },
+        { name: "secret", private: true, size: 1, permissions: { pull: true } },
+      ]);
+      const res = await lookup("pallets");
+      expect(res.json().repos.map((r: { name: string }) => r.name)).toEqual(["flask"]);
+      expect(requests().map(([, auth]) => auth)).toEqual([`Bearer ${SERVER_TOKEN}`, `Bearer ${SERVER_TOKEN}`]);
+    });
+
+    describe("with the person's token in X-GitHub-Token (#319)", () => {
+      beforeEach(() => {
+        vi.stubEnv("FORGEHUB_GITHUB_TOKEN", SERVER_TOKEN);
+      });
+
+      it("every repository it can pull, private ones marked, asked with that token only and never in the URL", async () => {
+        github(200, { login: "pallets", name: "Pallets", description: null });
+        github(200, [
+          { name: "flask", private: false, size: 12 },
+          { name: "secret", private: true, size: 3, permissions: { pull: true } },
+          { name: "hidden", private: true, size: 3, permissions: { pull: false } },
+          { name: "odd", size: 3 },
+        ]);
+        const res = await lookup("pallets", ada, ` ${TOKEN} `);
+        expect(res.statusCode).toBe(200);
+        expect(res.json().repos).toEqual([
+          { name: "flask", description: null, sizeKb: 12, fork: false, archived: false, private: false },
+          { name: "secret", description: null, sizeKb: 3, fork: false, archived: false, private: true },
+        ]);
+        expect(res.body).not.toContain(TOKEN);
+        const sent = requests();
+        expect(sent.map(([, auth]) => auth)).toEqual([`Bearer ${TOKEN}`, `Bearer ${TOKEN}`]);
+        expect(sent[1]![0]).toContain("type=all");
+        for (const [url] of sent) expect(url).not.toContain(TOKEN);
+      });
+
+      it.each([["too short", "ghp_short"], ["a character a token never has", `${TOKEN}-x`], ["empty", ""]])(
+        "400 for a header %s, without asking GitHub or echoing it",
+        async (_what, header) => {
+          const res = await lookup("pallets", ada, header);
+          expect(res.statusCode).toBe(400);
+          expect(res.json().error).toBe("Enter a GitHub token");
+          expect(res.body).not.toContain(TOKEN);
+          expect(fetchMock).not.toHaveBeenCalled();
+        },
+      );
+
+      it("400 when GitHub refuses the token, never naming it", async () => {
+        github(401, { message: "Bad credentials" });
+        const res = await lookup("pallets", ada, TOKEN);
+        expect(res.statusCode).toBe(400);
+        expect(res.json().error).toBe("GitHub refused your token. It may have expired or been revoked: give a new one.");
+        expect(res.body).not.toContain(TOKEN);
       });
     });
 
@@ -198,6 +269,77 @@ describe("GitHub organization import routes (#308)", () => {
       expect(created[0]).not.toHaveProperty("issueImport");
     });
 
+    describe("with the person's GitHub token (#319)", () => {
+      const created = () => vi.mocked(prisma.repo.create).mock.calls.map(([a]) => (a as { data: Record<string, unknown> }).data);
+      beforeEach(() => {
+        vi.stubEnv("FORGEHUB_GITHUB_TOKEN", SERVER_TOKEN);
+        github(200, { login: "pallets", name: "Pallets", description: null });
+        github(200, [
+          { name: "Flask", private: false, size: 12 },
+          { name: "click", private: true, size: 3, permissions: { pull: true } },
+          { name: "hidden", private: true, size: 3, permissions: { pull: false } },
+        ]);
+      });
+
+      it("each private one comes over private, each public one public, each with the token sealed for its import", async () => {
+        const res = await start({ into: intoNew, repos: two, githubToken: TOKEN });
+        expect(res.statusCode).toBe(201);
+        expect(res.json()).toEqual({ org: "pallets", queued: ["flask", "click"], skipped: [] });
+        expect(res.body).not.toContain(TOKEN);
+        expect(requests()).toEqual([
+          ["https://api.github.com/orgs/pallets", `Bearer ${TOKEN}`],
+          ["https://api.github.com/orgs/pallets/repos?type=all&sort=full_name&per_page=100&page=1", `Bearer ${TOKEN}`],
+        ]);
+        const [flask, click] = created();
+        expect(flask).toMatchObject({ name: "flask", visibility: "PUBLIC", importSource: "pallets/Flask" });
+        expect(click).toMatchObject({ name: "click", visibility: "PRIVATE", importSource: "pallets/click" });
+        for (const data of [flask!, click!]) {
+          const sealed = (data.importToken as { create: { token: string } }).create.token;
+          expect(sealed).not.toContain(TOKEN);
+          expect(decryptSecret(sealed, "forgehub github import token")?.toString("utf8")).toBe(TOKEN);
+        }
+      });
+
+      it("400 naming each one the token can't read, with nothing made", async () => {
+        const res = await start({ into: intoNew, repos: [...two, { name: "hidden", as: "hidden" }, { name: "nope", as: "nope" }], githubToken: TOKEN });
+        expect(res.statusCode).toBe(400);
+        expect(res.json().error).toBe("github.com/pallets has no repository your token can read named hidden, nope");
+        expect(res.body).not.toContain(TOKEN);
+        expect(prisma.organization.create).not.toHaveBeenCalled();
+        expect(createBareRepo).not.toHaveBeenCalled();
+        expect(prisma.repo.create).not.toHaveBeenCalled();
+      });
+
+      it("400 for a token that isn't one, without asking GitHub or echoing it", async () => {
+        fetchMock.mockReset();
+        const res = await start({ into: intoNew, repos: two, githubToken: `${TOKEN}-x` });
+        expect(res.statusCode).toBe(400);
+        expect(res.body).not.toContain(TOKEN);
+        expect(fetchMock).not.toHaveBeenCalled();
+        expect(prisma.organization.create).not.toHaveBeenCalled();
+      });
+
+      it("GitHub refusing the token: its message, with nothing made", async () => {
+        fetchMock.mockReset();
+        github(401, { message: "Bad credentials" });
+        const res = await start({ into: intoNew, repos: two, githubToken: TOKEN });
+        expect(res.statusCode).toBe(400);
+        expect(res.json().error).toBe("GitHub refused your token. It may have expired or been revoked: give a new one.");
+        expect(res.body).not.toContain(TOKEN);
+        expect(prisma.organization.create).not.toHaveBeenCalled();
+        expect(createBareRepo).not.toHaveBeenCalled();
+      });
+
+      it("without one: all public, no token kept, GitHub not asked", async () => {
+        fetchMock.mockReset();
+        const res = await start({ into: intoNew, repos: two });
+        expect(res.statusCode).toBe(201);
+        expect(created().map((d) => d.visibility)).toEqual(["PUBLIC", "PUBLIC"]);
+        for (const data of created()) expect(data).not.toHaveProperty("importToken");
+        expect(fetchMock).not.toHaveBeenCalled();
+      });
+    });
+
     describe("into an organization the caller already has", () => {
       const into = { create: false, handle: "Acme" };
       beforeEach(() => {
@@ -253,6 +395,11 @@ describe("GitHub organization import routes (#308)", () => {
   });
 
   describe("GET /orgs/:handle/imports", () => {
+    // What canRead looks at: the repositories are the importer's, in an org Ada owns and Bob is a bare member of.
+    const access = {
+      visibility: "PUBLIC", ownerId: "user-carol", collaborators: [], teamAccess: [],
+      org: { memberships: [{ userId: ADA, role: "OWNER" }, { userId: BOB, role: "MEMBER" }] },
+    };
     const get = (token: string | null = ada) =>
       app.inject({ method: "GET", url: "/orgs/acme/imports", headers: token ? { authorization: token } : {} });
 
@@ -267,10 +414,10 @@ describe("GitHub organization import routes (#308)", () => {
       vi.mocked(prisma.orgMembership.findUnique).mockResolvedValue({ role: "MEMBER" } as never);
       const later = new Date(Date.now() + 60_000);
       vi.mocked(prisma.repo.findMany).mockResolvedValue([
-        { name: "flask", importSource: "pallets/flask", importStatus: null, importError: null,
+        { ...access, name: "flask", importSource: "pallets/flask", importStatus: null, importError: null,
           issueImport: { stage: "comments", issues: 3, pulls: 1, comments: 0, releases: 0, waitUntil: later, error: null } },
-        { name: "click", importSource: "pallets/click", importStatus: "failed", importError: "Gone", issueImport: null },
-        { name: "jinja", importSource: "pallets/jinja", importStatus: "queued", importError: null,
+        { ...access, name: "click", importSource: "pallets/click", importStatus: "failed", importError: "Gone", issueImport: null },
+        { ...access, name: "jinja", importSource: "pallets/jinja", importStatus: "queued", importError: null,
           issueImport: { stage: "labels", issues: 0, pulls: 0, comments: 0, releases: 0, waitUntil: new Date(0), error: null } },
       ] as never);
       const res = await get();
@@ -282,12 +429,53 @@ describe("GitHub organization import routes (#308)", () => {
       expect(res.json()).toEqual({
         viewerRole: "MEMBER",
         repos: [
-          { name: "flask", source: "pallets/flask", status: "done", error: null,
+          { name: "flask", source: "pallets/flask", private: false, status: "done", error: null,
             issues: { stage: "comments", issues: 3, pulls: 1, comments: 0, releases: 0, waitUntil: later.toISOString(), error: null } },
-          { name: "click", source: "pallets/click", status: "failed", error: "Gone", issues: null },
-          { name: "jinja", source: "pallets/jinja", status: "queued", error: null,
+          { name: "click", source: "pallets/click", private: false, status: "failed", error: "Gone", issues: null },
+          { name: "jinja", source: "pallets/jinja", private: false, status: "queued", error: null,
             issues: { stage: "labels", issues: 0, pulls: 0, comments: 0, releases: 0, waitUntil: null, error: null } },
         ],
+      });
+    });
+
+    describe("a private imported repository (#319)", () => {
+      const secret = {
+        ...access, visibility: "PRIVATE", name: "secret", importSource: "pallets/secret", importStatus: "importing", importError: null, issueImport: null,
+      };
+      beforeEach(() => {
+        vi.mocked(prisma.organization.findUnique).mockResolvedValue({ id: "org-acme" } as never);
+        vi.mocked(prisma.repo.findMany).mockResolvedValue([
+          { ...access, name: "flask", importSource: "pallets/flask", importStatus: null, importError: null, issueImport: null },
+          secret,
+        ] as never);
+      });
+
+      it("is hidden from a member who can't read it, as on the organization's page", async () => {
+        vi.mocked(prisma.orgMembership.findUnique).mockResolvedValue({ role: "MEMBER" } as never);
+        const res = await get(bob);
+        expect(res.statusCode).toBe(200);
+        expect(res.json().repos.map((r: { name: string }) => r.name)).toEqual(["flask"]);
+        expect(res.body).not.toContain("secret");
+      });
+
+      it("is shown to a member a team grants it to", async () => {
+        vi.mocked(prisma.orgMembership.findUnique).mockResolvedValue({ role: "MEMBER" } as never);
+        vi.mocked(prisma.repo.findMany).mockResolvedValue([
+          { ...secret, teamAccess: [{ role: "READER", team: { memberships: [{ userId: BOB }] } }] },
+        ] as never);
+        expect((await get(bob)).json().repos).toMatchObject([{ name: "secret", private: true }]);
+      });
+
+      it("is shown, marked private, to an owner of the organization", async () => {
+        vi.mocked(prisma.orgMembership.findUnique).mockResolvedValue({ role: "OWNER" } as never);
+        const res = await get(ada);
+        expect(res.json()).toMatchObject({
+          viewerRole: "OWNER",
+          repos: [{ name: "flask", private: false }, { name: "secret", private: true, status: "importing" }],
+        });
+        expect(prisma.repo.findMany).toHaveBeenCalledWith(expect.objectContaining({
+          select: expect.objectContaining({ visibility: true, ownerId: true, collaborators: expect.anything(), org: expect.anything(), teamAccess: expect.anything() }),
+        }));
       });
     });
   });

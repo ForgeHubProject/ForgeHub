@@ -17,7 +17,8 @@ type Props = {
 /**
  * Import a GitHub organization (#308): find it, pick which of its public
  * repositories to bring and what each is called here, then into a new
- * organization or one you own. They import one after another.
+ * organization or one you own. They import one after another. With the person's
+ * GitHub token, its private ones they can read too, coming over private (#319).
  */
 export function ImportOrgPage({ token, user, onLogout }: Props) {
   const navigate = useNavigate();
@@ -26,6 +27,11 @@ export function ImportOrgPage({ token, user, onLogout }: Props) {
   const [looking, setLooking] = useState(false);
   const [lookupError, setLookupError] = useState<string | null>(null);
   const [org, setOrg] = useState<GithubOrg | null>(null);
+  // Only ever in this page's state, never stored (#319). The import uses the token the list was found with.
+  const [githubToken, setGithubToken] = useState("");
+  const [listedWith, setListedWith] = useState("");
+  // Each look starts the picking afresh: a token can change which repositories are listed.
+  const [lookups, setLookups] = useState(0);
   const [owned, setOwned] = useState<Organization[]>([]);
 
   useEffect(() => {
@@ -44,7 +50,10 @@ export function ImportOrgPage({ token, user, onLogout }: Props) {
     setLooking(true);
     setLookupError(null);
     try {
-      setOrg(await lookupGithubOrg(token, login));
+      const t = githubToken.trim();
+      setOrg(await lookupGithubOrg(token, login, t || undefined));
+      setListedWith(t);
+      setLookups((n) => n + 1);
     } catch (err) {
       setOrg(null);
       setLookupError(err instanceof Error ? err.message : "Could not find that organization");
@@ -59,7 +68,7 @@ export function ImportOrgPage({ token, user, onLogout }: Props) {
       <div className="mx-auto w-full max-w-[880px] flex-1 px-4 py-8">
         <h1 className="text-fh-2xl font-semibold text-fh-fg">Import an organization from GitHub</h1>
         <p className="mt-1 text-fh-base text-fh-fg-muted">
-          Brings an organization&apos;s public repositories over, one after another, each the way{" "}
+          Brings an organization&apos;s repositories over, one after another, each the way{" "}
           <Link to="/new/import" className="text-fh-accent-fg hover:underline">importing a repository</Link> does.
         </p>
 
@@ -69,7 +78,7 @@ export function ImportOrgPage({ token, user, onLogout }: Props) {
             required
             htmlFor="import-org"
             error={lookupError ?? undefined}
-            hint="Its public repositories are listed for you to pick from."
+            hint="Its public repositories are listed for you to pick from. With a GitHub token, the private ones it can read are too, and come over private."
           >
             {(id) => (
               <div className="flex flex-col gap-2 sm:flex-row">
@@ -90,13 +99,30 @@ export function ImportOrgPage({ token, user, onLogout }: Props) {
               </div>
             )}
           </Field>
+          <Field
+            label="GitHub token"
+            htmlFor="import-org-token"
+            hint="Needed for private repositories. A fine-grained token with read-only Contents, Metadata, Issues and Pull requests. Kept encrypted until each import is done, then deleted."
+          >
+            {(id) => (
+              <TextInput
+                id={id}
+                type="password"
+                value={githubToken}
+                onChange={(e) => setGithubToken(e.target.value)}
+                autoComplete="new-password"
+                spellCheck={false}
+              />
+            )}
+          </Field>
         </form>
 
         {org && (
           <OrgImportForm
-            key={org.login}
+            key={lookups}
             token={token}
             org={org}
+            githubToken={listedWith || undefined}
             owned={owned}
             onDone={(handle) => {
               toast("Import started", { tone: "success" });
@@ -110,9 +136,11 @@ export function ImportOrgPage({ token, user, onLogout }: Props) {
   );
 }
 
-export function OrgImportForm({ token, org, owned, onDone }: {
+export function OrgImportForm({ token, org, githubToken, owned, onDone }: {
   token: string;
   org: GithubOrg;
+  /** The person's GitHub token the list was found with (#319). */
+  githubToken?: string;
   owned: Organization[];
   onDone: (handle: string) => void;
 }) {
@@ -174,6 +202,7 @@ export function OrgImportForm({ token, org, owned, onDone }: {
         into,
         repos: chosen.map((r) => ({ name: r.name, as: nameOf(r.name).trim() })),
         importIssues: withIssues,
+        githubToken,
       });
       onDone(res.org);
     } catch (err) {
@@ -229,7 +258,7 @@ export function OrgImportForm({ token, org, owned, onDone }: {
       <fieldset className="m-0 flex flex-col gap-2 border-0 p-0">
         <legend className="mb-1 p-0 text-fh-sm font-semibold text-fh-fg">Repositories</legend>
         {org.repos.length === 0 ? (
-          <p className="text-fh-sm text-fh-fg-muted">github.com/{org.login} has no public repositories.</p>
+          <p className="text-fh-sm text-fh-fg-muted">github.com/{org.login} has no {githubToken ? "repositories your token can read" : "public repositories"}.</p>
         ) : (
           <>
             <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
@@ -270,6 +299,7 @@ export function OrgImportForm({ token, org, owned, onDone }: {
                       <span className="min-w-0">
                         <span className="flex flex-wrap items-center gap-1.5">
                           <span className="font-mono text-fh-sm font-semibold text-fh-fg">{r.name}</span>
+                          {r.private && <Badge tone="neutral" variant="outline">Private</Badge>}
                           {r.fork && <Badge tone="neutral" variant="outline">Fork</Badge>}
                           {r.archived && (
                             <span title="Archived on GitHub: it comes over archived, read-only until its owner unarchives it.">

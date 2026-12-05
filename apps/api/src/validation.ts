@@ -66,6 +66,12 @@ export const createTokenBodySchema = z.object({
 export const repoVisibilitySchema = z.enum(["public", "private"]);
 export const collaboratorRoleSchema = z.enum(["reader", "writer"]);
 
+/**
+ * A GitHub token a person gives for an import (#319): GitHub's token characters only, so it
+ * can never break out of the header it is sent in.
+ */
+export const githubTokenSchema = z.string().trim().regex(/^[A-Za-z0-9_]{20,255}$/, "Enter a GitHub token");
+
 export const createRepoBodySchema = z.object({
   name: repoNameSchema,
   description: z.string().max(2000).optional(),
@@ -80,14 +86,19 @@ export const createRepoBodySchema = z.object({
   /** Start from a template repository (#256): "owner/name". */
   template: z.string().regex(/^[\w.-]+\/[\w.-]+$/).optional(),
   /**
-   * Import a public GitHub repository (#289): its URL or "owner/name", parsed
-   * strictly in the route. The import is public like its source and takes its
+   * Import a GitHub repository (#289): its URL or "owner/name", parsed strictly in
+   * the route. The import is public or private like its source and takes its
    * description (unless one is given), topics and default branch.
    */
   importFrom: z.string().max(200).optional(),
   /** With `importFrom`: bring its labels, milestones, issues and comments too (#289, phase 2). */
   importIssues: z.boolean().optional(),
+  /** With `importFrom`: the person's GitHub token, needed for a private repository (#319). */
+  githubToken: githubTokenSchema.optional(),
 });
+
+/** POST …/import/retry and …/import/issues/retry: the person's GitHub token, given again (#319). */
+export const importRetryBodySchema = z.object({ githubToken: githubTokenSchema.optional() }).nullish();
 
 /** A pull-request merge method (issue #119). */
 export const mergeMethodSchema = z.enum(["merge", "squash", "rebase"]);
@@ -226,6 +237,8 @@ export const importGithubOrgBodySchema = z.object({
     .min(1)
     .max(1000),
   importIssues: z.boolean().optional().default(false),
+  /** The person's GitHub token: the organization's private repositories come over with it, private (#319). */
+  githubToken: githubTokenSchema.optional(),
 });
 
 /** PATCH /orgs/:handle — org profile settings (OWNER only). */

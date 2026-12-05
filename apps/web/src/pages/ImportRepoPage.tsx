@@ -22,9 +22,10 @@ export function repoNameFromUrl(url: string): string {
 }
 
 /**
- * Import a public GitHub repository (#289): its branches, tags, default branch,
+ * Import a GitHub repository (#289): its branches, tags, default branch,
  * description and topics. The server checks the URL and runs the import in the
- * background; the new repository's page shows how it goes.
+ * background; the new repository's page shows how it goes. A private one comes
+ * over private, through the person's own GitHub token (#319).
  */
 export function ImportRepoPage({ token, user, onLogout }: Props) {
   const navigate = useNavigate();
@@ -35,6 +36,8 @@ export function ImportRepoPage({ token, user, onLogout }: Props) {
   const [orgs, setOrgs] = useState<Organization[]>([]);
   const [namespace, setNamespace] = useState(PERSONAL);
   const [withIssues, setWithIssues] = useState(true);
+  // Only ever in this page's state: sent once with the import, never stored here (#319).
+  const [githubToken, setGithubToken] = useState("");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const repoName = name ?? repoNameFromUrl(url);
@@ -51,7 +54,7 @@ export function ImportRepoPage({ token, user, onLogout }: Props) {
     setError(null);
     try {
       const owner = namespace === PERSONAL ? undefined : namespace;
-      const repo = await createRepo(token, repoName.trim(), undefined, "public", owner, undefined, url.trim(), withIssues);
+      const repo = await createRepo(token, repoName.trim(), undefined, "public", owner, undefined, url.trim(), withIssues, githubToken.trim());
       toast("Import started", { tone: "success" });
       navigate(`/${repo.fullName}`);
     } catch (err) {
@@ -79,7 +82,7 @@ export function ImportRepoPage({ token, user, onLogout }: Props) {
             label="GitHub repository URL"
             required
             htmlFor="import-url"
-            hint="A public repository of up to 1 GB, as https://github.com/owner/name or owner/name."
+            hint="Up to 1 GB, as https://github.com/owner/name or owner/name. A private one needs a GitHub token."
           >
             {(id) => (
               <TextInput
@@ -90,6 +93,23 @@ export function ImportRepoPage({ token, user, onLogout }: Props) {
                 autoFocus
                 required
                 autoComplete="off"
+                spellCheck={false}
+              />
+            )}
+          </Field>
+
+          <Field
+            label="GitHub token"
+            htmlFor="import-github-token"
+            hint="Needed for a private repository. A fine-grained token with read-only Contents, Metadata, Issues and Pull requests. Kept encrypted until the import is done, then deleted."
+          >
+            {(id) => (
+              <TextInput
+                id={id}
+                type="password"
+                value={githubToken}
+                onChange={(e) => setGithubToken(e.target.value)}
+                autoComplete="new-password"
                 spellCheck={false}
               />
             )}
@@ -114,7 +134,7 @@ export function ImportRepoPage({ token, user, onLogout }: Props) {
             label="Repository name"
             required
             htmlFor="import-name"
-            hint="Lowercase letters, numbers, hyphens and dots only. It will be public, like the original."
+            hint="Lowercase letters, numbers, hyphens and dots only. It will be public or private, like the original."
           >
             {(id) => (
               <TextInput

@@ -5,7 +5,7 @@ import { Header } from "../components/Header";
 import { Footer } from "../components/Footer";
 import { importPhase, stillGoing } from "../lib/orgImport";
 import type { User } from "../types";
-import { Badge, Button, EmptyState, Spinner, useToast } from "../ui";
+import { Badge, Button, EmptyState, Spinner, TextInput, useToast } from "../ui";
 import { importedSoFar } from "./repo/issues/IssueImportBanner";
 
 type Props = {
@@ -108,14 +108,18 @@ function ImportRow({ token, handle, repo, canRetry, onChange }: {
 }) {
   const { toast } = useToast();
   const [retrying, setRetrying] = useState(false);
+  // A private one's Retry needs the person's GitHub token again: a stopped import keeps none (#319).
+  const [githubToken, setGithubToken] = useState("");
   const phase = importPhase(repo);
   const issues = repo.issues;
 
   async function retry() {
     setRetrying(true);
     try {
-      if (repo.status === "failed") await retryImport(token, handle, repo.name);
-      else await retryIssueImport(token, handle, repo.name);
+      const t = githubToken.trim();
+      if (repo.status === "failed") await retryImport(token, handle, repo.name, t);
+      else await retryIssueImport(token, handle, repo.name, t);
+      setGithubToken("");
       onChange();
     } catch (err) {
       toast(err instanceof Error ? err.message : "Couldn't retry", { tone: "danger" });
@@ -155,9 +159,24 @@ function ImportRow({ token, handle, repo, canRetry, onChange }: {
         {detail && <p className={`mt-1 text-fh-sm ${phase === "failed" ? "text-fh-danger-fg" : "text-fh-fg-muted"}`}>{detail}</p>}
       </div>
       {phase === "failed" && canRetry && (
-        <Button size="sm" variant="default" loading={retrying} onClick={() => void retry()}>
-          Retry
-        </Button>
+        <div className="flex flex-wrap items-center gap-2">
+          {repo.private && (
+            <TextInput
+              type="password"
+              sizing="sm"
+              value={githubToken}
+              onChange={(e) => setGithubToken(e.target.value)}
+              aria-label={`GitHub token for ${repo.name}`}
+              placeholder="GitHub token"
+              autoComplete="new-password"
+              spellCheck={false}
+              className="sm:w-56"
+            />
+          )}
+          <Button size="sm" variant="default" loading={retrying} onClick={() => void retry()}>
+            Retry
+          </Button>
+        </div>
       )}
     </li>
   );

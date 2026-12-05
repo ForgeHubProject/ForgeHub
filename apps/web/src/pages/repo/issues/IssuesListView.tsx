@@ -17,8 +17,8 @@ import { IssueImportBanner } from "./IssueImportBanner";
 
 type Sort = "newest" | "oldest";
 
-export function IssuesListView({ token, handle, repoName }: {
-  token: string; handle: string; repoName: string;
+export function IssuesListView({ token, handle, repoName, isPrivate }: {
+  token: string; handle: string; repoName: string; isPrivate: boolean;
 }) {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -382,7 +382,7 @@ export function IssuesListView({ token, handle, repoName }: {
 
   return (
     <div>
-      <IssueImportBanner token={token} handle={handle} repoName={repoName} onProgress={() => setReloadKey((k) => k + 1)} />
+      <IssueImportBanner token={token} handle={handle} repoName={repoName} isPrivate={isPrivate} onProgress={() => setReloadKey((k) => k + 1)} />
       <div className="flex items-center gap-3 mb-4">
         <div className="relative flex-1 min-w-0">
           <SearchIcon size={14} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-fh-fg-muted pointer-events-none" />

@@ -5,7 +5,7 @@ import { ApiError, createBranch, deleteRepo, forkRepo, getRepo, getRepoSocial, l
 import { Header } from "../components/Header";
 import { Footer } from "../components/Footer";
 import { NotFoundPage } from "./NotFoundPage";
-import { Badge, Button, ConfirmDialog, DropdownItem, DropdownMenu, DropdownSeparator, Spinner, TabNav, TabItem, useToast } from "../ui";
+import { Badge, Button, ConfirmDialog, DropdownItem, DropdownMenu, DropdownSeparator, Spinner, TabNav, TabItem, TextInput, useToast } from "../ui";
 import { BellIcon, CheckIcon, ChevronDownIcon } from "../ui/icons";
 import type { BranchInfo, Repo, RepoSocial, SyncForkResult, User, WatchLevel } from "../types";
 
@@ -191,6 +191,8 @@ export function RepoPage({ token, user, onLogout }: Props) {
   const [syncResult, setSyncResult] = useState<SyncForkResult | null>(null);
   // A failed GitHub import (#289): retry it, or delete the repository.
   const [retrying, setRetrying] = useState(false);
+  // A private one's retry needs the person's GitHub token again: a failed import keeps none (#319).
+  const [retryToken, setRetryToken] = useState("");
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
 
@@ -271,8 +273,9 @@ export function RepoPage({ token, user, onLogout }: Props) {
   async function handleRetryImport() {
     setRetrying(true);
     try {
-      const { importStatus } = await retryImport(token, h, r);
+      const { importStatus } = await retryImport(token, h, r, retryToken.trim());
       setRepo((cur) => cur && { ...cur, importStatus, importError: null });
+      setRetryToken("");
     } catch (e) {
       toast(e instanceof Error ? e.message : "Could not retry the import", { tone: "danger" });
     } finally {
@@ -663,7 +666,20 @@ export function RepoPage({ token, user, onLogout }: Props) {
             <p className="text-fh-sm font-semibold text-fh-fg">The import from github.com/{repo.importSource} failed</p>
             <p className="text-fh-sm text-fh-fg-muted mt-0.5">{repo.importError}</p>
             {canAdmin && (
-              <div className="mt-2 flex items-center gap-2">
+              <div className="mt-2 flex flex-wrap items-center gap-2">
+                {repo.visibility === "private" && (
+                  <TextInput
+                    type="password"
+                    sizing="sm"
+                    value={retryToken}
+                    onChange={(e) => setRetryToken(e.target.value)}
+                    aria-label="GitHub token"
+                    placeholder="GitHub token"
+                    autoComplete="new-password"
+                    spellCheck={false}
+                    className="sm:w-64"
+                  />
+                )}
                 <Button variant="primary" size="sm" loading={retrying} onClick={() => void handleRetryImport()}>
                   Retry import
                 </Button>
@@ -746,6 +762,7 @@ export function RepoPage({ token, user, onLogout }: Props) {
             repoName={r}
             user={user}
             splat={splat}
+            isPrivate={repo.visibility === "private"}
           />
         )}
         {activeTab === "pulls" && (
