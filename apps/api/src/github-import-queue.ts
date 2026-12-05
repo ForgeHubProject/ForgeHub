@@ -1,5 +1,5 @@
 import type { FastifyInstance } from "fastify";
-import { fetchGithubRepo, ImportError, parseGithubRepo, runGithubImport } from "./github-import.js";
+import { dropImportToken, fetchGithubRepo, ImportError, importTokenFor, parseGithubRepo, privateRefusal, runGithubImport } from "./github-import.js";
 import { startIssueImportIfAsked } from "./github-issue-import.js";
 import { prisma } from "./prisma.js";
 
@@ -51,7 +51,7 @@ async function drain(app: FastifyInstance, ownerId: string): Promise<void> {
       const next = await prisma.repo.findFirst({
         where: { ownerId, importStatus: "queued" },
         orderBy: [{ createdAt: "asc" }, { id: "asc" }],
-        select: { id: true, storageKey: true, importSource: true, description: true, _count: { select: { topics: true } } },
+        select: { id: true, storageKey: true, importSource: true, description: true, visibility: true, _count: { select: { topics: true } } },
       });
       if (!next) return;
       const resetAt = await runQueued(app, next, ownerId);
@@ -81,10 +81,14 @@ function waitFor(app: FastifyInstance, ownerId: string, at: Date): void {
  * Import one queued repository: ask GitHub about it now (it may have changed since
  * it was picked), fetch it, then start its issue import. Returns when to try again
  * if GitHub's hourly requests ran out; the repository then stays first in line.
+ * With the token the person gave, if any (#319); a failure drops it.
  */
 async function runQueued(
   app: FastifyInstance,
-  repo: { id: string; storageKey: string | null; importSource: string | null; description: string | null; _count: { topics: number } },
+  repo: {
+    id: string; storageKey: string | null; importSource: string | null; description: string | null; visibility: string;
+    _count: { topics: number };
+  },
   actorId: string,
 ): Promise<Date | null> {
   // Conditional, so it starts once even if it was deleted or retried meanwhile.
@@ -93,8 +97,10 @@ async function runQueued(
     data: { importStatus: "importing", importError: null },
   });
   if (count === 0) return null;
-  const fail = (importError: string) =>
-    prisma.repo.updateMany({ where: { id: repo.id, importStatus: "importing" }, data: { importStatus: "failed", importError } });
+  const fail = async (importError: string) => {
+    await prisma.repo.updateMany({ where: { id: repo.id, importStatus: "importing" }, data: { importStatus: "failed", importError } });
+    await dropImportToken(repo.id);
+  };
 
   const from = repo.importSource ? parseGithubRepo(repo.importSource) : null;
   if (!from || !repo.storageKey) {
@@ -102,8 +108,13 @@ async function runQueued(
     return null;
   }
   let source;
+  let token: string | null;
   try {
-    source = await fetchGithubRepo(from.owner, from.name);
+    token = await importTokenFor(repo.id);
+    source = await fetchGithubRepo(from.owner, from.name, token);
+    // Gone private since it was picked, into a repository public here: stops (#319).
+    const refusal = privateRefusal(source, token, repo.visibility);
+    if (refusal) throw refusal;
   } catch (e) {
     if (e instanceof ImportError && e.resetAt) {
       await prisma.repo.updateMany({ where: { id: repo.id, importStatus: "importing" }, data: { importStatus: "queued" } });
@@ -122,7 +133,7 @@ async function runQueued(
       },
     })
     .catch(() => {}); // deleted meanwhile: runGithubImport finds out too
-  await runGithubImport(app, { id: repo.id, storageKey: repo.storageKey }, actorId, source);
+  await runGithubImport(app, { id: repo.id, storageKey: repo.storageKey }, actorId, source, token);
   await startIssueImportIfAsked(app, repo.id);
   return null;
 }

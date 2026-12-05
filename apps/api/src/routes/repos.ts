@@ -6,7 +6,10 @@ import {
   bareRepoPathFromKey, buildStorageKey, createBareRepo, inspectBareRepo, moveBareRepo, removeBareRepo, removeAttachments, removeEmptyOwnerDir, removeSocialPreview,
 } from "../git-storage.js";
 import { seedFromTemplate } from "../repo-template.js";
-import { fetchGithubRepo, ImportError, parseGithubRepo, runGithubImport, type GithubRepo } from "../github-import.js";
+import {
+  fetchGithubRepo, ImportError, keepImportToken, parseGithubRepo, privateRefusal, runGithubImport, sealImportToken,
+  type GithubRepo,
+} from "../github-import.js";
 import { startIssueImport, startIssueImportIfAsked } from "../github-issue-import.js";
 import { hasImportsUnderWay, IMPORT_BUSY, runImportQueue } from "../github-import-queue.js";
 import { fillMissingFormats, parseFormats } from "../repo-formats.js";
@@ -23,6 +26,7 @@ import { ensureImplicitWatch, pruneWatchOnAccessLoss } from "../watch-service.js
 import {
   addCollaboratorBodySchema,
   createRepoBodySchema,
+  importRetryBodySchema,
   renameRepoBodySchema,
   transferRepoBodySchema,
   updateRepoBodySchema,
@@ -444,7 +448,8 @@ export async function repoRoutes(app: FastifyInstance) {
     async (request, reply) => {
       const parsed = createRepoBodySchema.safeParse(request.body);
       if (!parsed.success) {
-        return reply.status(400).send({ error: "Invalid body", details: parsed.error.flatten() });
+        const details = parsed.error.flatten();
+        return reply.status(400).send({ error: details.fieldErrors.githubToken?.[0] ?? "Invalid body", details });
       }
 
       const name = parsed.data.name.toLowerCase();
@@ -522,9 +527,11 @@ export async function repoRoutes(app: FastifyInstance) {
       let source: GithubRepo | null = null;
       // Behind the person's other imports when one is under way (#308).
       let queued = false;
+      // The person's own token (#319): then never the server's, and a private repository can come over.
+      const githubToken = from ? parsed.data.githubToken ?? null : null;
       if (from) {
         try {
-          source = await fetchGithubRepo(from.owner, from.name);
+          source = await fetchGithubRepo(from.owner, from.name, githubToken);
         } catch (e) {
           if (e instanceof ImportError) return reply.status(e.status).send({ error: e.message });
           throw e;
@@ -546,8 +553,8 @@ export async function repoRoutes(app: FastifyInstance) {
           data: {
             name,
             description: parsed.data.description?.trim() || source?.description || null,
-            // An import is public like its source, with its topics (#289).
-            visibility: source ? "PUBLIC" : fromApiVisibility(parsed.data.visibility),
+            // An import is public or private like its source (#289, #319), with its topics.
+            visibility: source ? (source.private ? "PRIVATE" : "PUBLIC") : fromApiVisibility(parsed.data.visibility),
             storageKey,
             ownerId,
             orgId,
@@ -557,6 +564,8 @@ export async function repoRoutes(app: FastifyInstance) {
               topics: { create: source.topics.map((topic) => ({ topic })) },
               // Waits for the git history, then starts (#289, phase 2).
               ...(parsed.data.importIssues && { issueImport: { create: {} } }),
+              // Encrypted, for the queue and the issue job; deleted when the import ends or stops (#319).
+              ...(githubToken && { importToken: { create: { token: sealImportToken(githubToken) } } }),
             }),
           },
           include: { owner: { select: { handle: true } }, org: { select: { handle: true } }, ...topicsInclude },
@@ -575,7 +584,7 @@ export async function repoRoutes(app: FastifyInstance) {
         void runImportQueue(app, ownerId);
       } else if (source) {
         const repoId = repo.id;
-        void runGithubImport(app, { id: repoId, storageKey }, ownerId, source)
+        void runGithubImport(app, { id: repoId, storageKey }, ownerId, source, githubToken)
           .then(() => startIssueImportIfAsked(app, repoId))
           .then(() => runImportQueue(app, ownerId));
       }
@@ -739,12 +748,33 @@ export async function repoRoutes(app: FastifyInstance) {
     },
   );
 
-  // POST /repos/:handle/:name/import/retry — run a failed GitHub import again (#289),
-  // checking its source again first (it may have gone private or grown).
+  /**
+   * A failed import, back to `status`, with the person's token if they gave one, in one
+   * transaction: conditional, so two retries at once start one job; the queue never sees it
+   * without its token; and a lost race or a failed write keeps neither (#319).
+   */
+  async function restartImport(repoId: string, status: "queued" | "importing", githubToken: string | null): Promise<boolean> {
+    return prisma.$transaction(async (tx) => {
+      const { count } = await tx.repo.updateMany({
+        where: { id: repoId, importStatus: "failed" },
+        data: { importStatus: status, importError: null },
+      });
+      if (count === 0) return false;
+      if (githubToken) await keepImportToken(repoId, githubToken, tx);
+      return true;
+    });
+  }
+
+  // POST /repos/:handle/:name/import/retry { githubToken? } — run a failed GitHub import again (#289),
+  // checking its source again first (it may have gone private or grown). A private one needs
+  // the person's token given again: a stopped import keeps none (#319).
   app.post(
     "/repos/:handle/:name/import/retry",
     { preHandler: [app.authenticate, adminScope] },
     async (request, reply) => {
+      const body = importRetryBodySchema.safeParse(request.body);
+      if (!body.success) return reply.status(400).send({ error: "Enter a GitHub token", details: body.error.flatten() });
+      const githubToken = body.data?.githubToken ?? null;
       const repo = await adminRepo(request, reply);
       if (!repo) return reply;
       const from = repo.importSource ? parseGithubRepo(repo.importSource) : null;
@@ -754,28 +784,25 @@ export async function repoRoutes(app: FastifyInstance) {
       const userId = request.user.sub;
       // Imports are in line by the person who started them (#308): behind the others when any are under way.
       if (await hasImportsUnderWay(repo.ownerId)) {
-        const { count } = await prisma.repo.updateMany({
-          where: { id: repo.id, importStatus: "failed" },
-          data: { importStatus: "queued", importError: null },
-        });
-        if (count === 0) return reply.status(409).send({ error: "This repository has no failed import to retry" });
+        if (!(await restartImport(repo.id, "queued", githubToken))) {
+          return reply.status(409).send({ error: "This repository has no failed import to retry" });
+        }
         void runImportQueue(app, repo.ownerId);
         return reply.status(202).send({ importStatus: "queued" });
       }
       let source: GithubRepo;
       try {
-        source = await fetchGithubRepo(from.owner, from.name);
+        source = await fetchGithubRepo(from.owner, from.name, githubToken);
+        const refusal = privateRefusal(source, githubToken, repo.visibility);
+        if (refusal) throw refusal;
       } catch (e) {
         if (e instanceof ImportError) return reply.status(e.status).send({ error: e.message });
         throw e;
       }
-      // Conditional, so two retries at once start one job.
-      const { count } = await prisma.repo.updateMany({
-        where: { id: repo.id, importStatus: "failed" },
-        data: { importStatus: "importing", importError: null },
-      });
-      if (count === 0) return reply.status(409).send({ error: "This repository has no failed import to retry" });
-      void runGithubImport(app, { id: repo.id, storageKey: repo.storageKey }, userId, source)
+      if (!(await restartImport(repo.id, "importing", githubToken))) {
+        return reply.status(409).send({ error: "This repository has no failed import to retry" });
+      }
+      void runGithubImport(app, { id: repo.id, storageKey: repo.storageKey }, userId, source, githubToken)
         .then(() => startIssueImportIfAsked(app, repo.id))
         .then(() => runImportQueue(app, repo.ownerId));
       return reply.status(202).send({ importStatus: "importing" });
@@ -803,12 +830,22 @@ export async function repoRoutes(app: FastifyInstance) {
     });
   });
 
-  // POST /repos/:handle/:name/import/issues/retry — carry on after it stopped.
+  // POST /repos/:handle/:name/import/issues/retry { githubToken? } — carry on after it stopped;
+  // from a private repository, with the person's token given again (#319).
   app.post("/repos/:handle/:name/import/issues/retry", { preHandler: [app.authenticate, adminScope] }, async (request, reply) => {
+    const body = importRetryBodySchema.safeParse(request.body);
+    if (!body.success) return reply.status(400).send({ error: "Enter a GitHub token", details: body.error.flatten() });
     const repo = await adminRepo(request, reply);
     if (!repo) return reply;
-    const { count } = await prisma.githubIssueImport.updateMany({ where: { repoId: repo.id, error: { not: null } }, data: { error: null } });
-    if (count === 0) return reply.status(409).send({ error: "This repository has no stopped issue import to retry" });
+    // One transaction, so a lost race or a failed write keeps no token and leaves the job stopped.
+    const githubToken = body.data?.githubToken;
+    const restarted = await prisma.$transaction(async (tx) => {
+      const { count } = await tx.githubIssueImport.updateMany({ where: { repoId: repo.id, error: { not: null } }, data: { error: null } });
+      if (count === 0) return false;
+      if (githubToken) await keepImportToken(repo.id, githubToken, tx);
+      return true;
+    });
+    if (!restarted) return reply.status(409).send({ error: "This repository has no stopped issue import to retry" });
     startIssueImport(app, repo.id);
     return reply.status(202).send({ stage: "importing" });
   });

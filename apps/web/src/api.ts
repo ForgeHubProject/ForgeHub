@@ -513,10 +513,12 @@ export async function createRepo(
   owner?: string,
   /** Start from a template repository (#256): "owner/name". */
   template?: string,
-  /** Import a public GitHub repository (#289): its URL or "owner/name". */
+  /** Import a GitHub repository (#289): its URL or "owner/name". */
   importFrom?: string,
   /** With importFrom: bring its labels, milestones, issues and comments too (#289, phase 2). */
   importIssues?: boolean,
+  /** With importFrom: the person's GitHub token, needed for a private repository (#319). */
+  githubToken?: string,
 ): Promise<Repo> {
   return req("/repos", {
     method: "POST",
@@ -524,13 +526,16 @@ export async function createRepo(
     body: JSON.stringify({
       name, description: description || undefined, visibility, owner: owner || undefined, template: template || undefined,
       importFrom: importFrom || undefined, importIssues: importFrom ? importIssues : undefined,
+      githubToken: importFrom ? githubToken || undefined : undefined,
     }),
   });
 }
 
-/** Run a failed GitHub import again (#289). Admins only. */
-export async function retryImport(token: string, handle: string, repoName: string): Promise<{ importStatus: "importing" | "queued" }> {
-  return req(`/repos/${handle}/${repoName}/import/retry`, { method: "POST", token });
+/** Run a failed GitHub import again (#289). Admins only. A private one needs the person's GitHub token again (#319). */
+export async function retryImport(
+  token: string, handle: string, repoName: string, githubToken?: string,
+): Promise<{ importStatus: "importing" | "queued" }> {
+  return req(`/repos/${handle}/${repoName}/import/retry`, { method: "POST", token, body: JSON.stringify({ githubToken: githubToken || undefined }) });
 }
 
 /** A repository's Insights (#256): weekly commits, code frequency, contributors. */
@@ -607,12 +612,13 @@ export async function getIssueImport(token: string | null, owner: string, repoNa
   return req(`/repos/${owner}/${repoName}/import/issues`, { token: token ?? undefined });
 }
 
-export async function retryIssueImport(token: string, owner: string, repoName: string): Promise<void> {
-  await req(`/repos/${owner}/${repoName}/import/issues/retry`, { method: "POST", token });
+/** Carry on after the issue import stopped; from a private repository, with the person's GitHub token again (#319). */
+export async function retryIssueImport(token: string, owner: string, repoName: string, githubToken?: string): Promise<void> {
+  await req(`/repos/${owner}/${repoName}/import/issues/retry`, { method: "POST", token, body: JSON.stringify({ githubToken: githubToken || undefined }) });
 }
 
-/** A public repository of a GitHub organization, to pick for an import (#308). */
-export type GithubOrgRepo = { name: string; description: string | null; sizeKb: number; fork: boolean; archived: boolean };
+/** A repository of a GitHub organization, to pick for an import (#308); private ones only through the person's token (#319). */
+export type GithubOrgRepo = { name: string; description: string | null; sizeKb: number; fork: boolean; archived: boolean; private: boolean };
 
 export type GithubOrg = {
   login: string;
@@ -629,8 +635,12 @@ export type GithubOrg = {
   maxSizeKb: number;
 };
 
-export async function lookupGithubOrg(token: string, login: string): Promise<GithubOrg> {
-  return req(`/import/github/orgs/${encodeURIComponent(login)}`, { token });
+/** With the person's GitHub token (#319), in a header so it never lands in a URL or a log, its private repositories too. */
+export async function lookupGithubOrg(token: string, login: string, githubToken?: string): Promise<GithubOrg> {
+  return req(`/import/github/orgs/${encodeURIComponent(login)}`, {
+    token,
+    headers: githubToken ? { "X-GitHub-Token": githubToken } : undefined,
+  });
 }
 
 export type OrgImportTarget =
@@ -640,7 +650,7 @@ export type OrgImportTarget =
 export async function importGithubOrg(
   token: string,
   login: string,
-  body: { into: OrgImportTarget; repos: Array<{ name: string; as: string }>; importIssues: boolean },
+  body: { into: OrgImportTarget; repos: Array<{ name: string; as: string }>; importIssues: boolean; githubToken?: string },
 ): Promise<{ org: string; queued: string[]; skipped: string[] }> {
   return req(`/import/github/orgs/${encodeURIComponent(login)}`, { method: "POST", token, body: JSON.stringify(body) });
 }
@@ -649,6 +659,8 @@ export async function importGithubOrg(
 export type OrgImportRepo = {
   name: string;
   source: string;
+  /** Private here: its Retry needs the person's GitHub token again (#319). */
+  private: boolean;
   status: "queued" | "importing" | "failed" | "done";
   error: string | null;
   issues: Omit<IssueImport, "source"> | null;
