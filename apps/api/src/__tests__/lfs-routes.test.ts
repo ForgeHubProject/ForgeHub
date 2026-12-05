@@ -25,6 +25,8 @@ const H = vi.hoisted(() => ({
   objects: new Map<string, { oid: string; size: bigint }>(),
   links: new Set<string>(),
   pats: new Map<string, { id: string; userId: string; scopes: string; expiresAt: Date | null }>(),
+  sshKeys: new Map<string, { userId: string }>(),
+  deployKeys: new Map<string, { repoId: string; readOnly: boolean }>(),
 }));
 
 vi.mock("../prisma.js", () => ({
@@ -42,6 +44,8 @@ vi.mock("../prisma.js", () => ({
       findUnique: vi.fn(async ({ where }: any) => H.pats.get(where.tokenHash) ?? null),
       update: vi.fn(async () => ({})),
     },
+    sSHKey: { findUnique: vi.fn(async ({ where }: any) => H.sshKeys.get(where.id) ?? null) },
+    deployKey: { findUnique: vi.fn(async ({ where }: any) => H.deployKeys.get(where.id) ?? null) },
     lfsObject: {
       upsert: vi.fn(async ({ where, create }: any) => {
         if (!H.objects.has(where.oid)) H.objects.set(where.oid, create);
@@ -67,6 +71,7 @@ import { createTestServer, authHeader } from "./helpers/server.js";
 import { hashToken } from "../tokens.js";
 import { lfsObjectPath, writeLfsObject } from "../git-storage.js";
 import { signLfsLink, verifyLfsLink, type LfsLink } from "../lfs/links.js";
+import { signLfsSshSignIn, verifyLfsSshSignIn, type LfsSshSignIn } from "../lfs/ssh.js";
 import { MAX_BATCH_OBJECTS, parseRange } from "../routes/lfs.js";
 
 const LFS = "application/vnd.git-lfs+json";
@@ -123,6 +128,15 @@ beforeEach(async () => {
   H.objects.clear();
   H.links.clear();
   H.pats.clear();
+  H.sshKeys = new Map([
+    ["key-alice", { userId: "alice" }],
+    ["key-bob", { userId: "bob" }],
+  ]);
+  H.deployKeys = new Map([
+    ["dk-ro", { repoId: "r-secret", readOnly: true }],
+    ["dk-rw", { repoId: "r-secret", readOnly: false }],
+    ["dk-carol", { repoId: "r-carol", readOnly: false }],
+  ]);
   await rm(`${storageRoot}-lfs`, { recursive: true, force: true });
   delete process.env["PUBLIC_URL"];
   delete process.env["FORGEHUB_LFS"];
@@ -395,6 +409,116 @@ describe("LFS transfer", () => {
     const past = await get(`bytes=${MODEL.length}-`);
     expect(past.statusCode).toBe(416);
     expect(past.headers["content-range"]).toBe(`bytes */${MODEL.length}`);
+  });
+});
+
+describe("LFS with an SSH sign-in (git-lfs-authenticate)", () => {
+  const remoteAuth = (signIn: Omit<LfsSshSignIn, "exp">, now?: number) => `RemoteAuth ${signLfsSshSignIn(signIn, now)}`;
+  // Signed when used: the test server sets the secret they're signed with.
+  let aliceUp: string;
+  let aliceDown: string;
+  beforeEach(() => {
+    aliceUp = remoteAuth({ repoId: "r-secret", operation: "upload", userId: "alice", sshKeyId: "key-alice" });
+    aliceDown = remoteAuth({ repoId: "r-secret", operation: "download", userId: "alice", sshKeyId: "key-alice" });
+  });
+  const one = (data: Buffer) => [{ oid: sha256(data), size: data.length }];
+
+  it("uploads and downloads as the person whose key it is", async () => {
+    const up = await linkFrom("alice/secret", "upload", MODEL, aliceUp);
+    expect(verifyLfsLink(up.header.replace(/^Bearer /, ""))).toMatchObject({ repoId: "r-secret", userId: "alice" });
+    expect((await put(up.href, up.header, MODEL)).statusCode).toBe(200);
+    expect(H.links.has(`r-secret:${MODEL_OID}`)).toBe(true);
+
+    const down = await linkFrom("alice/secret", "download", MODEL, aliceDown);
+    const fetched = await app.inject({ method: "GET", url: down.href, headers: { authorization: down.header } });
+    expect(fetched.rawPayload).toEqual(MODEL);
+  });
+
+  it("holds a sign-in to its own repository and direction", async () => {
+    await hold("r-secret", MODEL);
+    await hold("r-art", MODEL);
+    // An upload sign-in downloads too (a push reads first); a download sign-in never uploads.
+    expect((await batch("alice/secret", download(one(MODEL)), aliceUp)).json().objects[0].actions.download).toBeDefined();
+    const upWithDown = await batch("alice/secret", upload(one(TEXTURE)), aliceDown);
+    expect(upWithDown.statusCode).toBe(403);
+    // A sign-in for one repository opens no other, even one its person may use.
+    const elsewhere = await batch("alice/art", download(one(MODEL)), aliceDown);
+    expect(elsewhere.statusCode).toBe(403);
+    expect(elsewhere.json().message).toMatch(/isn't valid for this repository/);
+  });
+
+  it("ends with the key it was made with, and never outlasts its person's access", async () => {
+    await hold("r-secret", MODEL);
+    H.sshKeys.delete("key-alice");
+    const gone = await batch("alice/secret", download(one(MODEL)), aliceDown);
+    expect(gone.statusCode).toBe(403);
+    expect(gone.json().message).toBe("The SSH key this sign-in was made with has been removed.");
+    // Bob's key, but a repository Bob can't see: as if it weren't there.
+    const bobs = remoteAuth({ repoId: "r-secret", operation: "download", userId: "bob", sshKeyId: "key-bob" });
+    expect((await batch("alice/secret", download(one(MODEL)), bobs)).statusCode).toBe(404);
+    // Another person's key id doesn't make the sign-in theirs.
+    const swapped = remoteAuth({ repoId: "r-secret", operation: "download", userId: "alice", sshKeyId: "key-bob" });
+    expect((await batch("alice/secret", download(one(MODEL)), swapped)).statusCode).toBe(403);
+  });
+
+  it("refuses forged and expired sign-ins, and tokens of other kinds", async () => {
+    await hold("r-secret", MODEL);
+    const fields = { repoId: "r-secret", operation: "download" as const, userId: "alice", sshKeyId: "key-alice" };
+    const expired = remoteAuth(fields, Date.now() - 2 * 3600 * 1000);
+    const [, sig] = signLfsSshSignIn(fields).split(".");
+    const forged = `RemoteAuth ${Buffer.from(JSON.stringify({ ...fields, exp: 9e9 })).toString("base64url")}.x${sig}`;
+    // A link is signed with another key: it is never a sign-in, nor a sign-in a link.
+    const link = signLfsLink({ repoId: "r-secret", oid: MODEL_OID, action: "download", size: MODEL.length, userId: "alice" });
+    expect(verifyLfsSshSignIn(link)).toBeNull();
+    for (const authorization of [expired, forged, `RemoteAuth ${link}`, "RemoteAuth "]) {
+      const res = await batch("alice/secret", download(one(MODEL)), authorization);
+      expect(res.statusCode, authorization).toBe(403);
+    }
+    const asLink = await app.inject({
+      method: "GET",
+      url: `/git/alice/secret.git/info/lfs/objects/${MODEL_OID}`,
+      headers: { authorization: `Bearer ${signLfsSshSignIn(fields)}` },
+    });
+    expect(asLink.statusCode).toBe(403);
+  });
+
+  it("lets a deploy key read its own repository, and upload only when it may push", async () => {
+    await hold("r-secret", MODEL);
+    const ro = (operation: "download" | "upload") => remoteAuth({ repoId: "r-secret", operation, deployKeyId: "dk-ro" });
+    const rw = remoteAuth({ repoId: "r-secret", operation: "upload", deployKeyId: "dk-rw" });
+
+    const down = await linkFrom("alice/secret", "download", MODEL, ro("download"));
+    expect(verifyLfsLink(down.header.replace(/^Bearer /, ""))).toMatchObject({ deployKeyId: "dk-ro" });
+    expect((await app.inject({ method: "GET", url: down.href, headers: { authorization: down.header } })).rawPayload).toEqual(MODEL);
+    const refused = await batch("alice/secret", upload(one(TEXTURE)), ro("upload"));
+    expect(refused.statusCode).toBe(403);
+    expect(refused.json().message).toBe("This deploy key is read-only");
+
+    const up = await linkFrom("alice/secret", "upload", TEXTURE, rw);
+    expect((await put(up.href, up.header, TEXTURE)).statusCode).toBe(200);
+
+    // Another repository's deploy key reads nothing here, and a removed key's links stop.
+    const carols = remoteAuth({ repoId: "r-secret", operation: "download", deployKeyId: "dk-carol" });
+    expect((await batch("alice/secret", download(one(MODEL)), carols)).statusCode).toBe(404);
+    const late = await linkFrom("alice/secret", "upload", Buffer.from("late"), rw);
+    H.deployKeys.delete("dk-rw");
+    expect((await put(late.href, late.header, Buffer.from("late"))).statusCode).toBe(403);
+    H.deployKeys.delete("dk-ro");
+    expect((await app.inject({ method: "GET", url: down.href, headers: { authorization: down.header } })).statusCode).toBe(404);
+  });
+
+  it("lets a key nobody registered read public repositories, and nothing more", async () => {
+    await hold("r-art", MODEL);
+    await hold("r-secret", MODEL);
+    const guest = (repoId: string, operation: "download" | "upload") => remoteAuth({ repoId, operation });
+    expect((await batch("alice/art", download(one(MODEL)), guest("r-art", "download"))).statusCode).toBe(200);
+    // Not found, rather than a password prompt an SSH user has no answer to.
+    const hidden = await batch("alice/secret", download(one(MODEL)), guest("r-secret", "download"));
+    expect(hidden.statusCode).toBe(404);
+    expect(hidden.headers["lfs-authenticate"]).toBeUndefined();
+    const write = await batch("alice/art", upload(one(TEXTURE)), guest("r-art", "upload"));
+    expect(write.statusCode).toBe(403);
+    expect(write.json().message).toBe("Write access denied");
   });
 });
 

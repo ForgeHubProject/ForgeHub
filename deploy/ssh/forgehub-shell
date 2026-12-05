@@ -4,8 +4,8 @@
 # sshd has already proven the person holds the key with that fingerprint. This
 # hands their git command to ForgeHub's built-in SSH server, over loopback, as the
 # host's forward key acting for that fingerprint. ForgeHub applies the same access
-# checks and push hooks as for HTTPS, and accepts only git-upload-pack and
-# git-receive-pack — anything else is refused there.
+# checks and push hooks as for HTTPS, and accepts only git-upload-pack,
+# git-receive-pack and git-lfs-authenticate — anything else is refused there.
 set -eu
 CONF=${FORGEHUB_SSH_CONF:-/etc/forgehub/ssh.conf}
 # shellcheck disable=SC1090

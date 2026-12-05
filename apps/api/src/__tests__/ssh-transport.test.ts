@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { decideAccess, parseGitCommand, type AccessDecision } from "../ssh/server.js";
+import { decideAccess, parseGitCommand, parseLfsAuthenticateCommand, type AccessDecision } from "../ssh/server.js";
 import type { SshActor } from "../ssh/store.js";
 
 // ─── command parsing ──────────────────────────────────────────────────────────
@@ -47,6 +47,27 @@ describe("parseGitCommand", () => {
     expect(parseGitCommand("git-upload-pack '/alice.git'")).toBeNull();
     expect(parseGitCommand("git-upload-pack '/a/b/c.git'")).toBeNull();
     expect(parseGitCommand("git-upload-pack ''")).toBeNull();
+  });
+});
+
+describe("parseLfsAuthenticateCommand", () => {
+  it("reads the path and direction git-lfs sends, as its remote URL has them", () => {
+    expect(parseLfsAuthenticateCommand("git-lfs-authenticate alice/Art.git upload")).toEqual({
+      ownerHandle: "alice",
+      repoName: "art",
+      operation: "upload",
+    });
+    expect(parseLfsAuthenticateCommand("git-lfs-authenticate /alice/art.git download")?.operation).toBe("download");
+    expect(parseLfsAuthenticateCommand("git-lfs-authenticate 'alice/art' download")?.repoName).toBe("art");
+  });
+
+  it("takes nothing else", () => {
+    expect(parseLfsAuthenticateCommand("git-lfs-authenticate alice/art.git delete")).toBeNull();
+    expect(parseLfsAuthenticateCommand("git-lfs-authenticate alice/art.git")).toBeNull();
+    expect(parseLfsAuthenticateCommand("git-lfs-authenticate alice/art.git upload; rm -rf /")).toBeNull();
+    expect(parseLfsAuthenticateCommand("git-lfs-authenticate a/b/c.git upload")).toBeNull();
+    expect(parseLfsAuthenticateCommand("git-lfs-transfer alice/art.git upload")).toBeNull();
+    expect(parseLfsAuthenticateCommand(`git-lfs-authenticate ${"a".repeat(5000)}/b upload`)).toBeNull();
   });
 });
 
