@@ -70,6 +70,8 @@ import { socialPreviewRoutes } from "./routes/social-preview.js";
 import { attachmentRoutes } from "./routes/attachments.js";
 import { registrationMode } from "./registration.js";
 import { serverInfoRoutes } from "./routes/server-info.js";
+import { lfsRoutes } from "./routes/lfs.js";
+import { checkLfsSettings } from "./lfs/settings.js";
 import { startSshServer } from "./ssh/server.js";
 import { resolvePatBearer } from "./pat-auth.js";
 import { hasScope, type PatScope } from "./scopes.js";
@@ -87,6 +89,7 @@ export async function buildServer() {
   }
 
   registrationMode(); // fail fast on an invalid FORGEHUB_REGISTRATION
+  checkLfsSettings(); // and on invalid Git LFS settings (#305)
 
   const app = Fastify({ logger: true });
 
@@ -240,6 +243,8 @@ export async function buildServer() {
 
   await app.register(projectRoutes);
   await app.register(gitHttpRoutes);
+  // Git LFS beside it (#305): /git/<owner>/<repo>.git/info/lfs.
+  await app.register(lfsRoutes);
 
   // Profiles (issue #115) — registered last so its new /users/* routes sit after
   // the auth surfaces they extend.
