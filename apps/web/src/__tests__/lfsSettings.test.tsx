@@ -24,10 +24,10 @@ describe("Git LFS settings", () => {
   it("shows the repository's files, the owner's storage against the cap, and the largest file", () => {
     const html = render(storage());
     expect(html).toContain("27 files · 30 MB");
-    expect(html).toContain("256 MB</span> of 1.0 GB used across gamedev's repositories");
+    expect(html).toContain("256 MB</span> of 1 GB used across gamedev's repositories");
     expect(html).toMatch(/aria-valuenow="25"/);
     expect(html).toContain("bg-fh-accent-emphasis");
-    expect(html).toContain("2.0 GB");
+    expect(html).toContain("2 GB");
     expect(html).not.toContain("turned off");
   });
 

@@ -2300,6 +2300,8 @@ function MergePolicySection({
 // ── Git LFS (#305) ────────────────────────────────────────────────────────────
 
 const plural = (n: number, one: string, many: string) => `${n.toLocaleString()} ${n === 1 ? one : many}`;
+/** A limit reads whole when it is: "1 GB", not "1.0 GB". */
+const formatLimit = (n: number) => formatBytes(n).replace(/\.0 /, " ");
 
 const notice = (text: string) => (
   <p className="text-fh-sm text-fh-fg-muted rounded-md border border-fh-border bg-fh-surface px-4 py-3">{text}</p>
@@ -2369,7 +2371,7 @@ export function LfsStorageView({ storage, handle }: { storage: RepoLfsStorage; h
             ) : (
               <div>
                 <p>
-                  <span className="text-fh-fg">{formatBytes(owner.bytes)}</span> of {formatBytes(quotaBytes)} used across {handle}'s
+                  <span className="text-fh-fg">{formatBytes(owner.bytes)}</span> of {formatLimit(quotaBytes)} used across {handle}'s
                   repositories
                 </p>
                 <div
@@ -2392,7 +2394,7 @@ export function LfsStorageView({ storage, handle }: { storage: RepoLfsStorage; h
               </div>
             )}
           </InfoRow>
-          <InfoRow label="Largest file">{formatBytes(storage.maxObjectBytes)}</InfoRow>
+          <InfoRow label="Largest file">{formatLimit(storage.maxObjectBytes)}</InfoRow>
         </dl>
       </div>
       <p className="text-fh-sm text-fh-fg-muted mt-3">
