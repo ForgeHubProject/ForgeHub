@@ -6,7 +6,6 @@ import { promisify } from "node:util";
 import { bareRepoPathFromKey } from "./git-storage.js";
 import { formatsInEffect, loadActiveFormats, readFormatsFile } from "./forge-formats.js";
 import { loadHandlerPins } from "./forge-handlers.js";
-import { firstHandlerForPathAndFormats } from "./handlers/index.js";
 import { officialMergingExtensions, officialWasmMerge } from "./fhr/official-handlers.js";
 import { handlerMaxBytes } from "./fhr/limits.js";
 
@@ -280,10 +279,11 @@ async function conflictedFiles(tmpDir: string): Promise<string[] | null> {
   }
 }
 
-// Attempt to resolve all conflicted files using their semantic handler: the
-// official FHR handler's merge where one declares it, else the built-in
-// registry. Returns true only if every conflict was resolved; false if any are
-// unresolvable.
+// Attempt to resolve all conflicted files with the official FHR handler's
+// merge. Returns true only if every conflict was resolved; false if any are
+// unresolvable — no handler that merges the format, a side over the handler
+// limit, the handler failing, or conflicts it reports. There is no fallback to
+// a merge of ForgeHub's own (#74): such a file stays conflicted.
 async function trySemanticResolve(tmpDir: string, activeExts: Set<string>): Promise<boolean> {
   if (activeExts.size === 0) return false;
 
@@ -300,25 +300,11 @@ async function trySemanticResolve(tmpDir: string, activeExts: Set<string>): Prom
     // Added on one side and deleted on the other: nothing to merge.
     if (!ours || !theirs) return false;
 
-    let blob: Buffer;
     const official = await officialWasmMerge(file, activeExts, base ?? Buffer.alloc(0), ours, theirs);
-    if (official.kind === "merged") {
-      // Semantic conflicts the handler could not reconcile stay conflicts.
-      if (official.conflicts.length > 0) return false;
-      blob = official.blob;
-    } else {
-      const handler = firstHandlerForPathAndFormats(file, activeExts);
-      if (!handler?.merge || !handler.capabilities.semanticMerge) return false;
-      let result;
-      try {
-        result = await handler.merge(base ?? Buffer.alloc(0), ours, theirs);
-      } catch {
-        return false;
-      }
-      // If the handler itself reports unresolved semantic conflicts, bubble up
-      if (result.conflicts && result.conflicts.conflicts.length > 0) return false;
-      blob = result.blob;
-    }
+    if (official.kind !== "merged") return false;
+    // Semantic conflicts the handler could not reconcile stay conflicts.
+    if (official.conflicts.length > 0) return false;
+    const blob = official.blob;
 
     const fullPath = path.join(tmpDir, file);
     await mkdir(path.dirname(fullPath), { recursive: true });
@@ -1395,98 +1381,6 @@ export async function commitFileToBranch(
     } catch {
       // A concurrent push moved the tip between clone and push.
       return { ok: false, conflict: true };
-    }
-
-    const { stdout: sha } = await execFile("git", ["rev-parse", "HEAD"], { cwd: tmpDir, maxBuffer: MAX });
-    return { ok: true, sha: sha.trim() };
-  } finally {
-    await rm(tmpDir, { recursive: true, force: true });
-  }
-}
-
-/** Paths changed between two branch tips (merge-base..from, plus to-only). */
-export async function listFilesDifferingBetweenBranches(
-  storageKey: string,
-  toBranch: string,
-  fromBranch: string,
-): Promise<string[]> {
-  try {
-    const out = await git(storageKey, ["diff", "--name-only", toBranch, fromBranch]);
-    return out.split("\n").map((p) => p.trim()).filter(Boolean);
-  } catch {
-    return [];
-  }
-}
-
-/**
- * Merge fromBranch into toBranch, writing resolved file contents for given paths,
- * then commit and push. Works when merge stops with conflicts (overwrites those paths).
- */
-export async function performMergeWithResolvedFiles(
-  storageKey: string,
-  fromBranch: string,
-  toBranch: string,
-  message: string,
-  resolvedFiles: Record<string, string>,
-): Promise<MergeResult> {
-  const repoPath = bareRepoPathFromKey(storageKey);
-  const tmpDir = await mkdtemp(path.join(tmpdir(), "fh-merge-resolve-"));
-
-  try {
-    await execFile("git", ["clone", "--no-local", repoPath, tmpDir], { maxBuffer: MAX });
-    await execFile("git", ["checkout", toBranch], { cwd: tmpDir, maxBuffer: MAX });
-
-    try {
-      await execFile("git", ["merge-base", "--is-ancestor", `origin/${fromBranch}`, "HEAD"], {
-        cwd: tmpDir,
-        maxBuffer: MAX,
-      });
-      return { ok: false, alreadyMerged: true };
-    } catch {
-      /* not merged yet */
-    }
-
-    const activeExts = await mergeFormats(tmpDir, `origin/${fromBranch}`);
-    await protectHandlerFormats(tmpDir, activeExts);
-
-    try {
-      await execFile(
-        "git",
-        [...MERGE_IDENTITY, "merge", "--no-ff", "--no-commit", `origin/${fromBranch}`],
-        { cwd: tmpDir, maxBuffer: MAX },
-      );
-    } catch {
-      /* conflicts expected — continue with resolved file writes */
-    }
-
-    for (const [relPath, content] of Object.entries(resolvedFiles)) {
-      const full = path.join(tmpDir, relPath);
-      await mkdir(path.dirname(full), { recursive: true });
-      await writeFile(full, content, "utf8");
-      await execFile("git", ["add", "--", relPath], { cwd: tmpDir, maxBuffer: MAX });
-    }
-
-    // Whatever the reviewer did not resolve by hand, the handlers merge — and
-    // anything still conflicted is not committed as whichever side git left in
-    // the worktree (for a handler format, that is ours, silently).
-    const remaining = await conflictedFiles(tmpDir);
-    if (remaining === null) return { ok: false, conflicts: true };
-    if (remaining.length > 0 && !(await trySemanticResolve(tmpDir, activeExts))) {
-      return { ok: false, conflicts: true };
-    }
-
-    await execFile("git", ["add", "-A"], { cwd: tmpDir, maxBuffer: MAX });
-
-    try {
-      await execFile("git", [...MERGE_IDENTITY, "commit", "-m", message], { cwd: tmpDir, maxBuffer: MAX });
-    } catch {
-      return { ok: false, conflicts: true };
-    }
-
-    try {
-      await execFile("git", ["push", "origin", toBranch], { cwd: tmpDir, maxBuffer: MAX, env: INTERNAL_PUSH_ENV });
-    } catch {
-      return { ok: false, conflicts: true };
     }
 
     const { stdout: sha } = await execFile("git", ["rev-parse", "HEAD"], { cwd: tmpDir, maxBuffer: MAX });

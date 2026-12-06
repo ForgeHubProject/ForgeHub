@@ -10,7 +10,7 @@ import { officialWasmDiff } from "../fhr/official-handlers.js";
 import { handlerBuild } from "../fhr/manifest.js";
 import { sanitizeAssetName } from "./releases.js";
 import { recordEvent } from "../timeline-service.js";
-import type { StructuredDiff, DiffChange } from "../handlers/types.js";
+import type { StructuredDiff, DiffChange } from "../fhr/structured-diff.js";
 
 // Default design upload cap mirrors the release-asset default (100 MiB). The
 // multipart plugin is registered once with the release cap; each design upload

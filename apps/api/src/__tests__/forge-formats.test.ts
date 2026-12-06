@@ -9,8 +9,6 @@ import {
   parseForgeFormats,
   parseIgnoredFormats,
 } from "../forge-formats.js";
-import { firstHandlerForPathAndFormats } from "../handlers/index.js";
-import { GLTF_SCENE_HANDLER_ID, PLAIN_TEXT_HANDLER_ID } from "../handlers/types.js";
 
 describe("parseForgeFormats", () => {
   it("parses one extension per line, ignoring comments and blanks", () => {
@@ -109,27 +107,5 @@ describe("loadActiveFormats", () => {
 
   it("resolves symbolic refs like HEAD in a work dir", async () => {
     expect(await loadActiveFormats(repo.workDir, "HEAD")).toEqual(new Set([".txt"]));
-  });
-});
-
-describe("firstHandlerForPathAndFormats", () => {
-  it("returns the matching handler when the extension is opted in", () => {
-    const handler = firstHandlerForPathAndFormats("scene/model.gltf", new Set([".gltf"]));
-    expect(handler?.id).toBe(GLTF_SCENE_HANDLER_ID);
-    const text = firstHandlerForPathAndFormats("notes.txt", new Set([".txt"]));
-    expect(text?.id).toBe(PLAIN_TEXT_HANDLER_ID);
-  });
-
-  it("returns undefined when the extension is not opted in", () => {
-    expect(firstHandlerForPathAndFormats("scene/model.gltf", new Set([".txt"]))).toBeUndefined();
-  });
-
-  it("returns undefined for an empty set (repo did not opt in)", () => {
-    expect(firstHandlerForPathAndFormats("notes.txt", new Set())).toBeUndefined();
-  });
-
-  it("is case-insensitive on the file extension", () => {
-    const handler = firstHandlerForPathAndFormats("Model.GLTF", new Set([".gltf"]));
-    expect(handler?.id).toBe(GLTF_SCENE_HANDLER_ID);
   });
 });

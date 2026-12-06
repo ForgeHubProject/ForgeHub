@@ -9,7 +9,7 @@ import {
 import { DEFAULT_HANDLER_MAX_BYTES } from "../fhr/limits.js";
 import { WasmBusyError, WasmTimeoutError } from "../fhr/wasm-runtime.js";
 import { __setManifestForTests, __resetManifest } from "../fhr/manifest.js";
-import type { StructuredDiff } from "../handlers/types.js";
+import type { StructuredDiff } from "../fhr/structured-diff.js";
 
 // A stubbed manifest so no test touches the network. The wasm URL ends with the
 // canonical `forge-handler-<id>.wasm` name the wasm fetch is asserted against.

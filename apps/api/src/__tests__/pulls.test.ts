@@ -1036,6 +1036,20 @@ describe("merge/revert push fan-out (wave-B MINOR-1)", () => {
     );
   });
 
+  it("400s for merge-resolve's removed per-file mode: only ours/theirs (#74)", async () => {
+    vi.mocked(prisma.pullRequest.findFirst).mockResolvedValue(makePR() as never);
+    const { resolvePullRequestMerge } = await import("../merge/resolve-pull.js");
+    vi.mocked(resolvePullRequestMerge).mockClear();
+    const res = await app.inject({
+      method: "POST", url: "/repos/alice/my-repo/pulls/1/merge-resolve",
+      headers: { authorization: ownerToken },
+      payload: { files: [{ sourceFile: "scene.gltf", entities: [{ entityId: "n1", side: "theirs" }] }] },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error).toBe("Provide strategy ('ours' | 'theirs')");
+    expect(vi.mocked(resolvePullRequestMerge)).not.toHaveBeenCalled();
+  });
+
   it("fires a `push` fan-out on a successful merge-resolve", async () => {
     vi.mocked(prisma.pullRequest.findFirst).mockResolvedValue(makePR() as never);
     vi.mocked(prisma.pullRequest.update).mockResolvedValue(makePR({ state: "MERGED" }) as never);

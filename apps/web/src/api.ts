@@ -1,13 +1,13 @@
 import type {
   BlameHunk, BranchInfo, BranchProtection, BranchProtectionRules, CheckSummary, CommitDetail,
-  CommitInfo, Composition, Constraint, Contributions, Contributors, DeployKey, Design, DesignCompareResult,
+  CommitInfo, Composition, Contributions, Contributors, DeployKey, Design, DesignCompareResult,
   DesignVersion, DiffChange, FeedPage, FileDiff, ForkSummary, Issue, IssueComment,
   Label, Milestone, Notification, OrgProfile, OrgRole, Organization, PersonCard, ExploreRepo, ActivityMonth, SavedReply, RefActivity, RepoInsights, NotificationPrefs, NotificationReasonKey, BlockedUser, InboxView, InboxReason, InboxAction, PRFileEntry, PatScope,
   PersonalAccessToken, ProjectColumn, ProjectDetail, ProjectItem, ProjectSubjectType,
   ProjectSummary, ProtectedTag, PublicProfile, PullRequest, ReactionEmoji, ReactionState,
   RefCompareResult, Release, ReleaseAsset, Repo, RepoSocial, RepoTemplates, RequestedReviewer,
   Review, ReviewComment, ReviewCommentPosition, SSHKey, SavedFilter,
-  SessionInfo, Snapshot, SyncForkResult, Team, TimelineEvent,
+  SessionInfo, SyncForkResult, Team, TimelineEvent,
   TreeCommits, TreeEntry, User, WatchLevel, Webhook, WebhookDelivery, WebhookEvent, WorkflowRun,
 } from "./types";
 import { signInPath } from "./lib/guest";
@@ -779,89 +779,6 @@ export async function updateTopics(
   });
 }
 
-export async function ingestSnapshot(
-  token: string,
-  handle: string,
-  repoName: string,
-  gltf: unknown,
-  label?: string,
-  sourceFile?: string,
-  handlerId?: string,
-): Promise<Snapshot> {
-  return req(`/repos/${handle}/${repoName}/snapshots`, {
-    method: "POST",
-    token,
-    body: JSON.stringify({ gltf, label, sourceFile, ...(handlerId ? { handlerId } : {}) }),
-  });
-}
-
-export async function createConstraint(
-  token: string,
-  handle: string,
-  repoName: string,
-  snapshotId: string,
-  entityAId: string,
-  entityBId: string,
-  positionFixed: boolean,
-  rotationFixed: boolean,
-): Promise<Constraint> {
-  return req(`/repos/${handle}/${repoName}/snapshots/${snapshotId}/constraints`, {
-    method: "POST",
-    token,
-    body: JSON.stringify({ entityAId, entityBId, positionFixed, rotationFixed }),
-  });
-}
-
-export async function deleteSnapshot(
-  token: string,
-  handle: string,
-  repoName: string,
-  snapshotId: string,
-): Promise<void> {
-  return req(`/repos/${handle}/${repoName}/snapshots/${snapshotId}`, { method: "DELETE", token });
-}
-
-export async function deleteEntity(
-  token: string,
-  handle: string,
-  repoName: string,
-  snapshotId: string,
-  entityId: string,
-): Promise<{ snapshotDeleted: boolean; snapshotId?: string; deletedEntities?: number; deletedConstraints?: number }> {
-  return req(`/repos/${handle}/${repoName}/snapshots/${snapshotId}/entities/${entityId}`, {
-    method: "DELETE",
-    token,
-  });
-}
-
-export async function deleteConstraint(
-  token: string,
-  handle: string,
-  repoName: string,
-  snapshotId: string,
-  constraintId: string,
-): Promise<void> {
-  return req(`/repos/${handle}/${repoName}/snapshots/${snapshotId}/constraints/${constraintId}`, {
-    method: "DELETE",
-    token,
-  });
-}
-
-export async function moveEntityPosition(
-  token: string,
-  handle: string,
-  repoName: string,
-  snapshotId: string,
-  entityId: string,
-  delta: [number, number, number],
-): Promise<{ movedEntityIds: string[]; delta: [number, number, number] }> {
-  return req(`/repos/${handle}/${repoName}/snapshots/${snapshotId}/entities/${entityId}/position`, {
-    method: "PATCH",
-    token,
-    body: JSON.stringify({ delta }),
-  });
-}
-
 // ─── branches ────────────────────────────────────────────────────────────────
 
 export async function listBranches(
@@ -1191,34 +1108,16 @@ export async function updateRepoMergePolicy(
   });
 }
 
-export type MergeSide = "base" | "incoming";
-
-export type TextFileMergeResolution = {
-  sourceFile: string;
-  hunks: Array<{ hunkId: string; side: MergeSide }>;
-};
-
-export type GltfFileMergeResolution = {
-  sourceFile: string;
-  entities?: Array<{ entityId: string; side: MergeSide }>;
-  fields?: Array<{ entityId: string; field: string; side: MergeSide }>;
-};
-
-export type MergeFileResolution = TextFileMergeResolution | GltfFileMergeResolution;
-
 export async function resolveMergePr(
   token: string,
   handle: string,
   repoName: string,
   number: number,
-  options: { strategy: "ours" | "theirs" } | { files: MergeFileResolution[] },
+  options: { strategy: "ours" | "theirs" },
   commitMessage?: string,
   override?: boolean,
 ): Promise<{ merged: boolean; sha: string }> {
-  const body =
-    "strategy" in options
-      ? { strategy: options.strategy, commitMessage, override }
-      : { files: options.files, commitMessage, override };
+  const body = { strategy: options.strategy, commitMessage, override };
   return req(`/repos/${handle}/${repoName}/pulls/${number}/merge-resolve`, {
     method: "POST",
     token,

@@ -1,6 +1,6 @@
 import { Worker } from "node:worker_threads";
 import { fileURLToPath } from "node:url";
-import type { StructuredDiff } from "../handlers/types.js";
+import type { StructuredDiff } from "./structured-diff.js";
 
 /** One unresolved conflict a handler's merge reports, at a diff path. */
 export type WasmConflict = { path: string; ours: unknown; theirs: unknown };
@@ -403,7 +403,7 @@ export type InstantiateOptions = {
 /**
  * Instantiate an official FHR handler's WebAssembly build in a Worker and
  * return a typed diff() wrapper. Rejects if the wasm fails to initialize, so
- * the caller can fall back to the built-in TS handler.
+ * the caller can try the handler's other build, or report it unavailable.
  *
  * Security: only *official* handlers reach here (see official-handlers.ts);
  * community handlers are never fetched or executed server-side. The wasm runs

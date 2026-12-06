@@ -1,7 +1,7 @@
 import { extname } from "node:path";
 import { prisma } from "./prisma.js";
 import { officialWasmDiff } from "./fhr/official-handlers.js";
-import type { DiffChange } from "./handlers/types.js";
+import type { DiffChange } from "./fhr/structured-diff.js";
 
 /**
  * The scene structure a file holds — its nodes, meshes and materials — read by

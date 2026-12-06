@@ -11,12 +11,10 @@ import {
   resolveBranchSha,
   readFileAtBranch,
   readFileAtBranchExact,
-  listFilesDifferingBetweenBranches,
   listTags,
   createTag,
   deleteTag,
   performMerge,
-  performMergeWithResolvedFiles,
   performSquashMerge,
   performRebaseMerge,
   performRevert,
@@ -272,69 +270,6 @@ describe("performMerge", () => {
     }
   }, 30_000);
 });
-
-describe("performMergeWithResolvedFiles", () => {
-  it("merges a conflicting change using provided resolved content", async () => {
-    const r = await createTestRepo("merge/resolved.git");
-    try {
-      const def = await (await makeCommit(r.workDir, { "f.txt": "shared\n" }, "base"), defaultBranch(r.storageKey));
-      await checkoutBranch(r.workDir, "feature");
-      await makeCommit(r.workDir, { "f.txt": "feature-edit\n" }, "feature");
-      await execFile("git", ["-C", r.workDir, "checkout", def]);
-      await makeCommit(r.workDir, { "f.txt": "main-edit\n" }, "main edit");
-
-      const result = await performMergeWithResolvedFiles(
-        r.storageKey, "feature", def, "resolved merge",
-        { "f.txt": "manually-resolved\n" },
-      );
-      expect(result.ok).toBe(true);
-
-      if (result.ok) {
-        const content = await readFileAtBranch(r.storageKey, def, "f.txt");
-        expect(content).toBe("manually-resolved");
-      }
-    } finally {
-      await r.cleanup();
-    }
-  }, 30_000);
-});
-
-// ─── File diff between branches ───────────────────────────────────────────────
-
-describe("listFilesDifferingBetweenBranches", () => {
-  it("returns files changed on feature branch relative to main", async () => {
-    const r = await createTestRepo("diff/files.git");
-    try {
-      const def = await (await makeCommit(r.workDir, { "shared.txt": "shared" }, "base"), defaultBranch(r.storageKey));
-      await checkoutBranch(r.workDir, "feature");
-      await makeCommit(r.workDir, { "feature-only.txt": "new" }, "feature file");
-      await execFile("git", ["-C", r.workDir, "checkout", def]);
-
-      const files = await listFilesDifferingBetweenBranches(r.storageKey, def, "feature");
-      expect(files).toContain("feature-only.txt");
-      expect(files).not.toContain("shared.txt");
-    } finally {
-      await r.cleanup();
-    }
-  }, 30_000);
-
-  it("returns empty array when branches are identical", async () => {
-    const r = await createTestRepo("diff/identical.git");
-    try {
-      const def = await (await makeCommit(r.workDir, { "a.txt": "a" }, "base"), defaultBranch(r.storageKey));
-      const def2 = await defaultBranch(r.storageKey);
-      const sha = await resolveBranchSha(r.storageKey, def2);
-      await createBranch(r.storageKey, "copy", sha!);
-
-      const files = await listFilesDifferingBetweenBranches(r.storageKey, def, "copy");
-      expect(files).toHaveLength(0);
-    } finally {
-      await r.cleanup();
-    }
-  }, 30_000);
-});
-
-// ─── Squash merge ─────────────────────────────────────────────────────────────
 
 describe("performSquashMerge", () => {
   it("collapses the branch into exactly one commit with the merger's author and message", async () => {

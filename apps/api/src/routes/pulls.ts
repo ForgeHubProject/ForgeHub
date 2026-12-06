@@ -9,7 +9,7 @@ import { emitRepoEvent } from "../webhook-service.js";
 import { resolveMilestoneFilter } from "../milestone-filter.js";
 import { syncBodyReferences, closeIssuesForMergedPull } from "../references-service.js";
 import { nextNumber } from "../numbering.js";
-import { resolvePullRequestMerge, type MergeFileResolution } from "../merge/resolve-pull.js";
+import { resolvePullRequestMerge } from "../merge/resolve-pull.js";
 import { liveRange, pullRange } from "../pull-range.js";
 import { ingestCommitRange } from "../ingest.js";
 import { bareRepoPathFromKey } from "../git-storage.js";
@@ -765,16 +765,12 @@ export async function pullRoutes(app: FastifyInstance) {
     const body = request.body as {
       strategy?: string;
       commitMessage?: string;
-      files?: MergeFileResolution[];
       override?: boolean;
     };
 
-    const hasFiles = Array.isArray(body.files) && body.files.length > 0;
     const strategy = body.strategy;
-    if (!hasFiles && strategy !== "ours" && strategy !== "theirs") {
-      return reply.status(400).send({
-        error: "Provide strategy ('ours' | 'theirs') or a non-empty files resolution list",
-      });
+    if (strategy !== "ours" && strategy !== "theirs") {
+      return reply.status(400).send({ error: "Provide strategy ('ours' | 'theirs')" });
     }
 
     // Resolve the head SHA once (review staleness + check-summary lookup).
@@ -795,9 +791,7 @@ export async function pullRoutes(app: FastifyInstance) {
 
     const message =
       body.commitMessage?.trim()
-      || (hasFiles
-        ? `Merge '${pr.fromBranch}' into '${pr.toBranch}' (#${pr.number}) [granular]`
-        : `Merge '${pr.fromBranch}' into '${pr.toBranch}' (#${pr.number}) [resolved: ${strategy}]`);
+      || `Merge '${pr.fromBranch}' into '${pr.toBranch}' (#${pr.number}) [resolved: ${strategy}]`;
 
     const beforeSha = await resolveBranchSha(repo.storageKey, pr.toBranch);
 
@@ -805,23 +799,7 @@ export async function pullRoutes(app: FastifyInstance) {
     const range = await liveRange(repo.storageKey, pr.toBranch, pr.fromBranch);
     let result: Awaited<ReturnType<typeof resolvePullRequestMerge>>;
     try {
-      result = hasFiles
-        ? await resolvePullRequestMerge(
-            repo.storageKey,
-            repo.id,
-            pr.toBranch,
-            pr.fromBranch,
-            message,
-            { files: body.files! },
-          )
-        : await resolvePullRequestMerge(
-            repo.storageKey,
-            repo.id,
-            pr.toBranch,
-            pr.fromBranch,
-            message,
-            { strategy: strategy as "ours" | "theirs" },
-          );
+      result = await resolvePullRequestMerge(repo.storageKey, pr.toBranch, pr.fromBranch, message, strategy);
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Merge failed";
       app.log.error({ err }, "merge-resolve failed");

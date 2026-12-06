@@ -20,7 +20,6 @@ import {
   caseInsensitiveGlob,
   defaultBranch,
   performMerge,
-  performMergeWithResolvedFiles,
   performRebaseMerge,
   performSquashMerge,
   readFileAtBranchExact,
@@ -161,14 +160,20 @@ describe("PR merges hand handler formats to the FHR handler", () => {
     expect(await readFileAtBranchExact(repo.storageKey, def, "model.obj")).toBe(bottom);
   }, 30_000);
 
-  it("merges handler formats the reviewer did not resolve by hand", async () => {
-    const calls = standIn();
+  it("leaves the file conflicted when the handler's merge fails: ForgeHub has no merge of its own (#74)", async () => {
+    __setOfficialHandlerForTests("obj", {
+      diff: async () => ({ version: "1.0", format: "obj", changes: [] }),
+      semanticMerge: true,
+      merge: async () => {
+        throw new Error("wasm obj: unreadable model");
+      },
+    });
     await divergedRepo("model.obj");
 
-    const result = await performMergeWithResolvedFiles(repo.storageKey, "feature", def, "resolve", {});
-    expect(result.ok).toBe(true);
-    expect(calls).toHaveLength(1);
-    expect(await readFileAtBranchExact(repo.storageKey, def, "model.obj")).toBe(MERGED);
+    const result = await performMerge(repo.storageKey, "feature", def, "merge feature");
+    expect(result).toMatchObject({ ok: false, conflicts: true });
+    // Nothing was pushed: main still has only its own edit.
+    expect(await readFileAtBranchExact(repo.storageKey, def, "model.obj")).toBe(bottom);
   }, 30_000);
 
   it("leaves formats whose handler declares no merge to git, as before", async () => {
