@@ -364,14 +364,18 @@ Repositories can keep large files (models, PSDs, audio) in [Git LFS](https://git
 | `PUT /git/:handle/:repo/info/lfs/objects/:oid` | Upload one object through its link |
 | `GET /git/:handle/:repo/info/lfs/objects/:oid` | Download one object through its link (resumable with `Range`) |
 | `POST /git/:handle/:repo/info/lfs/verify` | Confirm an upload arrived |
+| `GET /repos/:handle/:name/lfs` | What the repository stores, and its owner against their cap (repository admins; Settings → Git LFS) |
 
 - **Access** is a clone's for downloads and a push's for uploads: public repositories download without signing in, and an upload needs write access (and `repo:write` on a token).
 - **Links.** Each object in a batch answer travels on its own signed link: one repository, one object, one direction, for an hour. A slow upload of a large file can outlive the session that started it.
 - **Storage.** Objects are stored once per server, by content, at `<GIT_STORAGE_ROOT>-lfs/<oid[0:2]>/<oid[2:4]>/<oid>`, after their SHA-256 and size are checked. A repository can download only the objects it links: an upload is asked for again even when the server already holds the bytes for another repository, so knowing a file's hash is never enough to read it.
-- **Settings.** `FORGEHUB_LFS` (`on` by default, or `off`) and `FORGEHUB_LFS_MAX_OBJECT_BYTES` (2 GiB by default, as on GitHub's free plan); see `.env.example`.
+- **Forks** link their parent's objects instead of copying them, when they're made and again whenever they sync, so a fork's LFS files work at once and take no space.
+- **Storage caps.** `FORGEHUB_LFS_QUOTA_BYTES` caps what each owner (a person, or an organization for its repositories) stores across their repositories; unset, there is no cap. Each object counts once per owner, however many of their repositories hold it, and a fork's inherited objects count for the parent's owner, not the fork's. The batch answers an upload that would go over with a per-object `507` that says how much is used, and the upload itself is checked again. Repository settings show the numbers under Git LFS.
+- **Cleanup.** Deleting a repository drops its links. An hourly sweep (and one at boot) marks objects no repository links, and removes them, bytes and row, once they have stayed unlinked for a day; an upload of a marked object clears its mark first. Unfinished uploads older than a day go too.
+- **Settings.** `FORGEHUB_LFS` (`on` by default, or `off`), `FORGEHUB_LFS_MAX_OBJECT_BYTES` (2 GiB by default, as on GitHub's free plan) and `FORGEHUB_LFS_QUOTA_BYTES` (no cap by default); see `.env.example`.
 - **Behind a proxy**, the `/git/` location needs what the bundled nginx files give it: no request size limit (`client_max_body_size 0`), no request or response buffering, and the client's `Host` passed through (object links are built from `PUBLIC_URL`, or from the address the request came in on).
 
-Not yet: git-lfs over SSH remotes (`git-lfs-authenticate`), reading LFS files on the web (file views and format diffs still see the pointer), forks sharing their parent's objects, storage caps, and file locking. Each is a later step of #305.
+Not yet: git-lfs over SSH remotes (`git-lfs-authenticate`), reading LFS files on the web (file views and format diffs still see the pointer), and file locking. Each is a later step of #305.
 
 ### Git over SSH (issue #116)
 

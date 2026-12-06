@@ -25,6 +25,11 @@ vi.mock("../prisma.js", () => ({
       count: vi.fn().mockResolvedValue(0),
       create: vi.fn(),
     },
+    // Forks link their parent's Git LFS objects (#305); these repositories have none.
+    repoLfsObject: {
+      findMany: vi.fn().mockResolvedValue([]),
+      createMany: vi.fn().mockResolvedValue({ count: 0 }),
+    },
   },
 }));
 

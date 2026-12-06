@@ -19,6 +19,7 @@ import { handlerWasmRoutes } from "./routes/handler-wasm.js";
 import { devUiRoutes } from "./routes/dev-ui.js";
 import { forkRoutes } from "./routes/forks.js";
 import { gitHttpRoutes } from "./routes/git-http.js";
+import { startLfsSweep } from "./lfs/sweep.js";
 import { issueRoutes } from "./routes/issues.js";
 import { designRoutes } from "./routes/designs.js";
 import { labelRoutes } from "./routes/labels.js";
@@ -285,6 +286,8 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       await resumeImportQueues(app).catch((err) => {
         app.log.warn({ err }, "GitHub import queue recovery failed");
       });
+      // Git LFS objects no repository links any more are removed a day later (#305).
+      startLfsSweep(app.log);
       return app.listen({ port, host: "0.0.0.0" }).then(() => {
         app.log.info(`Listening on http://localhost:${port}`);
       });

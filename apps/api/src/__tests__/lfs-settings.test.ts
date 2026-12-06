@@ -5,19 +5,22 @@ import { signLfsLink, verifyLfsLink } from "../lfs/links.js";
 const owner = { ownerId: "alice", orgId: null };
 
 describe("LFS settings", () => {
-  it("is on, with a 2 GiB limit, unless the server says otherwise", () => {
+  it("is on, with a 2 GiB limit and no cap, unless the server says otherwise", () => {
     expect(lfsEnabled({})).toBe(true);
     expect(lfsEnabled({ FORGEHUB_LFS: "" })).toBe(true);
     expect(lfsEnabled({ FORGEHUB_LFS: " OFF " })).toBe(false);
-    expect(lfsLimitsFor(owner, {})).toEqual({ maxObjectBytes: DEFAULT_MAX_OBJECT_BYTES });
+    expect(lfsLimitsFor(owner, {})).toEqual({ maxObjectBytes: DEFAULT_MAX_OBJECT_BYTES, quotaBytes: null });
     expect(DEFAULT_MAX_OBJECT_BYTES).toBe(2 * 1024 ** 3);
-    expect(lfsLimitsFor(owner, { FORGEHUB_LFS_MAX_OBJECT_BYTES: "1048576" })).toEqual({ maxObjectBytes: 1048576 });
+    expect(
+      lfsLimitsFor(owner, { FORGEHUB_LFS_MAX_OBJECT_BYTES: "1048576", FORGEHUB_LFS_QUOTA_BYTES: "1073741824" }),
+    ).toEqual({ maxObjectBytes: 1048576, quotaBytes: 1073741824 });
   });
 
   it("stops the server on a setting it can't read", () => {
     expect(() => checkLfsSettings({ FORGEHUB_LFS: "yes" })).toThrow('FORGEHUB_LFS must be "on" or "off"');
     for (const bad of ["0", "-5", "2GB", "1e9", "1.5"]) {
       expect(() => checkLfsSettings({ FORGEHUB_LFS_MAX_OBJECT_BYTES: bad }), bad).toThrow("FORGEHUB_LFS_MAX_OBJECT_BYTES");
+      expect(() => checkLfsSettings({ FORGEHUB_LFS_QUOTA_BYTES: bad }), bad).toThrow("FORGEHUB_LFS_QUOTA_BYTES");
     }
     expect(() => checkLfsSettings({})).not.toThrow();
   });

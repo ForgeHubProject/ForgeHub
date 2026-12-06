@@ -43,6 +43,8 @@ vi.mock("../prisma.js", () => ({
       update: vi.fn(async () => ({})),
     },
     lfsObject: {
+      // An upload clears a cleanup mark first (lfs/sweep.ts); nothing here is ever marked.
+      updateMany: vi.fn(async () => ({ count: 0 })),
       upsert: vi.fn(async ({ where, create }: any) => {
         if (!H.objects.has(where.oid)) H.objects.set(where.oid, create);
         return H.objects.get(where.oid);

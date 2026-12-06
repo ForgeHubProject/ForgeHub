@@ -1653,16 +1653,22 @@ model BackfillMarker {
 // server already holds the bytes for another one.
 model LfsObject {
   // SHA-256 of the content, lowercase hex.
-  oid       String          @id
-  size      BigInt
-  createdAt DateTime        @default(now())
-  repos     RepoLfsObject[]
+  oid        String          @id
+  size       BigInt
+  createdAt  DateTime        @default(now())
+  // When the cleanup sweep found no repository linking it; null while one does.
+  // A day after, the sweep removes it (lfs/sweep.ts).
+  orphanedAt DateTime?
+  repos      RepoLfsObject[]
 }
 
 model RepoLfsObject {
   repoId    String
   oid       String
   createdAt DateTime @default(now())
+  // Linked because the repository is a fork of one that has it, not uploaded to
+  // it: it isn't counted in the fork owner's storage (lfs/usage.ts).
+  inherited Boolean  @default(false)
 
   repo   Repo      @relation(fields: [repoId], references: [id], onDelete: Cascade)
   object LfsObject @relation(fields: [oid], references: [oid], onDelete: Cascade)

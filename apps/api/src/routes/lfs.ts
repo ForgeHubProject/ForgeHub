@@ -1,11 +1,13 @@
 import { Readable } from "node:stream";
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { prisma } from "../prisma.js";
-import { canRead, canWrite } from "../repo-access.js";
+import { canAdmin, canRead, canWrite, resolveRepo } from "../repo-access.js";
 import { hasScope } from "../scopes.js";
 import { siteOrigin } from "../site-origin.js";
 import { LfsContentMismatch, isLfsOid, lfsObjectSize, openLfsObject, writeLfsObject } from "../git-storage.js";
 import { formatBytes, lfsEnabled, lfsLimitsFor } from "../lfs/settings.js";
+import { overQuota, ownerLfsBytes, repoLfsUsage, type LfsOwner } from "../lfs/usage.js";
+import { claimLfsObject } from "../lfs/sweep.js";
 import { LFS_LINK_SECONDS, lfsLinkFromHeader, signLfsLink, type LfsLink, type LfsLinkAction } from "../lfs/links.js";
 import {
   findRepoForGit,
@@ -23,6 +25,9 @@ import {
  *   PUT  objects/<oid>   upload one object, through its link
  *   GET  objects/<oid>   download one object, through its link
  *   POST verify          after an upload: is the object there now?
+ *
+ * and, for the repository's settings page, `GET /repos/<owner>/<repo>/lfs`:
+ * what it stores, and what its owner stores against their cap.
  *
  * The batch call signs in as git does (password, session token or personal
  * access token) and is checked as a clone or a push would be. Each object then
@@ -94,10 +99,31 @@ async function linkObject(repoId: string, oid: string, size: number): Promise<vo
   const exists = (err: unknown) => {
     if ((err as { code?: string }).code !== "P2002") throw err;
   };
-  await prisma.lfsObject.upsert({ where: { oid }, create: { oid, size: BigInt(size) }, update: {} }).catch(exists);
+  await prisma.lfsObject
+    .upsert({ where: { oid }, create: { oid, size: BigInt(size) }, update: { orphanedAt: null } })
+    .catch(exists);
   await prisma.repoLfsObject
     .upsert({ where: { repoId_oid: { repoId, oid } }, create: { repoId, oid }, update: {} })
     .catch(exists);
+}
+
+/** What storing these would take the owner over their cap, as each object's refusal. */
+async function quotaRefusals(
+  owner: LfsOwner,
+  quotaBytes: number | null,
+  wanted: { oid: string; size: number }[],
+): Promise<Map<string, string>> {
+  const refusals = new Map<string, string>();
+  if (quotaBytes === null || wanted.length === 0) return refusals;
+  const { used, over } = await overQuota(owner, quotaBytes, wanted);
+  for (const oid of over) {
+    refusals.set(
+      oid,
+      `This would take the repository owner's Git LFS storage over its limit of ${formatBytes(quotaBytes)} ` +
+        `(${formatBytes(used)} used).`,
+    );
+  }
+  return refusals;
 }
 
 /** The size of `oid` as `repoId` holds it, or null when the repository doesn't link it or the bytes are gone. */
@@ -188,7 +214,8 @@ export async function lfsRoutes(app: FastifyInstance) {
       expires_in: LFS_LINK_SECONDS,
     });
 
-    const answer = async (item: unknown): Promise<ObjectAnswer> => {
+    type Checked = { oid: string; size: number; held: number | null } | ObjectAnswer;
+    const check = async (item: unknown): Promise<Checked> => {
       const { oid, size } = (item ?? {}) as { oid?: unknown; size?: unknown };
       if (typeof oid !== "string" || !isLfsOid(oid)) {
         return { oid: String(oid), size, error: { code: 422, message: "An object id is a SHA-256 in lowercase hex." } };
@@ -196,7 +223,24 @@ export async function lfsRoutes(app: FastifyInstance) {
       if (typeof size !== "number" || !Number.isSafeInteger(size) || size < 0) {
         return { oid, size, error: { code: 422, message: "An object's size is a whole number of bytes." } };
       }
-      const held = await heldSize(repo.id, oid);
+      return { oid, size, held: await heldSize(repo.id, oid) };
+    };
+    const checked = await Promise.all(objects.map(check));
+    // The uploads this batch would add to the owner's storage, in the order asked.
+    const refusals =
+      operation === "upload"
+        ? await quotaRefusals(
+            repo,
+            limits.quotaBytes,
+            checked.flatMap((c) =>
+              "held" in c && c.held !== c.size && c.size <= limits.maxObjectBytes ? [{ oid: c.oid, size: c.size }] : [],
+            ),
+          )
+        : new Map<string, string>();
+
+    const answer = (c: Checked): ObjectAnswer => {
+      if (!("held" in c)) return c;
+      const { oid, size, held } = c;
       if (operation === "download") {
         if (held === null) return { oid, size, error: { code: 404, message: "Object does not exist" } };
         const link = { repoId: repo.id, oid, action: "download" as const, size: held, userId: actor?.userId };
@@ -207,6 +251,8 @@ export async function lfsRoutes(app: FastifyInstance) {
         const message = `${formatBytes(size)} is over this server's limit of ${formatBytes(limits.maxObjectBytes)} per file.`;
         return { oid, size, error: { code: 422, message } };
       }
+      const refused = refusals.get(oid);
+      if (refused) return { oid, size, error: { code: 507, message: refused } };
       const link = { repoId: repo.id, oid, action: "upload" as const, size, userId: actor?.userId };
       return {
         oid,
@@ -216,7 +262,7 @@ export async function lfsRoutes(app: FastifyInstance) {
       };
     };
 
-    const answers = await Promise.all(objects.map(answer));
+    const answers = checked.map(answer);
     reply.header("Content-Type", LFS_JSON);
     return reply.send(JSON.stringify({ transfer: "basic", objects: answers, hash_algo: "sha256" }));
   });
@@ -230,10 +276,13 @@ export async function lfsRoutes(app: FastifyInstance) {
     // The link was signed for someone who could write; they may not any more.
     const refused = uploadRefusal(repo, link.userId);
     if (refused) return sendError(reply, 403, refused);
-    const { maxObjectBytes } = lfsLimitsFor(repo);
+    const { maxObjectBytes, quotaBytes } = lfsLimitsFor(repo);
     if (link.size > maxObjectBytes) {
       return sendError(reply, 413, `This server's limit is ${formatBytes(maxObjectBytes)} per file.`);
     }
+    // Checked again here: another push may have used the room since the batch.
+    const overCap = (await quotaRefusals(repo, quotaBytes, [{ oid: link.oid, size: link.size }])).get(link.oid);
+    if (overCap) return sendError(reply, 507, overCap);
     // git-lfs always sends the length, as S3 requires of an upload; with it the
     // HTTP parser itself stops a body at that many bytes.
     const declared = request.headers["content-length"];
@@ -243,6 +292,7 @@ export async function lfsRoutes(app: FastifyInstance) {
     }
 
     const body = (request.body as Readable | undefined) ?? Readable.from([]);
+    await claimLfsObject(link.oid);
     try {
       await writeLfsObject(link.oid, link.size, body);
     } catch (err) {
@@ -291,4 +341,25 @@ export async function lfsRoutes(app: FastifyInstance) {
     reply.header("Content-Type", LFS_JSON);
     return reply.send("{}");
   });
+
+  // What the repository stores in Git LFS, and its owner against their cap: for its settings page.
+  app.get<{ Params: { handle: string; name: string } }>(
+    "/repos/:handle/:name/lfs",
+    { preHandler: [app.authenticate] },
+    async (request, reply) => {
+      const repo = await resolveRepo(request.params.handle, request.params.name);
+      if (!repo || !canRead(repo, request.user.sub)) return reply.status(404).send({ error: "Not found" });
+      if (!canAdmin(repo, request.user.sub)) {
+        return reply.status(403).send({ error: "Only the repository's admins can see its storage" });
+      }
+      const limits = lfsLimitsFor(repo);
+      const [usage, ownerBytes] = await Promise.all([repoLfsUsage(repo.id), ownerLfsBytes(repo)]);
+      return {
+        enabled: lfsEnabled(),
+        repo: usage,
+        owner: { bytes: ownerBytes, quotaBytes: limits.quotaBytes },
+        maxObjectBytes: limits.maxObjectBytes,
+      };
+    },
+  );
 }

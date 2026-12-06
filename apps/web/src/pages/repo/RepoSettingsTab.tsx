@@ -4,8 +4,9 @@ import {
   addCollaborator, addDeployKey, addProtectedTag, Collaborator, createLabel, createWebhook, deleteBranchProtection, deleteDeployKey, deleteLabel, deleteRepo, deleteSocialPreview, deleteWebhook,
   fetchSocialPreview, getBranchProtection, getRepo, getTopics, listBranches, listCollaborators, listDeployKeys, listLabels, listProtectedTags, listWebhooks, listWebhookDeliveries,
   putBranchProtection, redeliverWebhookDelivery, removeCollaborator, removeProtectedTag, renameRepo, transferRepo, cancelTransfer, getPendingTransfer, updateLabel, updateRepo, updateRepoMergePolicy, updateTopics, updateWebhook,
-  uploadSocialPreview, type MergeMethod, type PendingTransfer,
+  uploadSocialPreview, getRepoLfsStorage, type MergeMethod, type PendingTransfer, type RepoLfsStorage,
 } from "../../api";
+import { formatBytes } from "../../lib/fileFacts";
 import { expiresIn } from "../../lib/expiresIn";
 import { UserSearchInput } from "../../components/UserSearchInput";
 import type {
@@ -43,6 +44,8 @@ const WEBHOOK = "M8.5 4.5a1.5 1.5 0 00-1.415 2A.75.75 0 015.67 7.003 3 3 0 118.5
 const BRANCH = "M9.5 3.25a2.25 2.25 0 1 1 3 2.122V6A2.5 2.5 0 0 1 10 8.5H6a1 1 0 0 0-1 1v1.128a2.251 2.251 0 1 1-1.5 0V5.372a2.25 2.25 0 1 1 1.5 0v1.836A2.493 2.493 0 0 1 6 7h4a1 1 0 0 0 1-1v-.628A2.25 2.25 0 0 1 9.5 3.25Zm-6 0a.75.75 0 1 0 1.5 0 .75.75 0 0 0-1.5 0Zm8.25-.75a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5ZM4.25 12a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Z";
 const TAG = "M1 7.775V2.75C1 1.784 1.784 1 2.75 1h5.025c.464 0 .91.184 1.238.513l6.25 6.25a1.75 1.75 0 0 1 0 2.474l-5.026 5.026a1.75 1.75 0 0 1-2.474 0l-6.25-6.25A1.75 1.75 0 0 1 1 7.775Zm1.5 0c0 .066.026.13.073.177l6.25 6.25a.25.25 0 0 0 .354 0l5.025-5.025a.25.25 0 0 0 0-.354l-6.25-6.25a.25.25 0 0 0-.177-.073H2.75a.25.25 0 0 0-.25.25ZM6 5a1 1 0 1 1 0 2 1 1 0 0 1 0-2Z";
 const KEY = "M10.5 0a5.499 5.499 0 00-5.243 7.148L.436 11.97a1.489 1.489 0 00-.436 1.053v1.487C0 15.328.672 16 1.5 16h1.487c.395 0 .774-.157 1.054-.436l.31-.311a.75.75 0 00.22-.53v-.807h.807a.75.75 0 00.53-.22l.716-.716a.75.75 0 00.22-.53v-.807h.462l4.822-4.821A5.499 5.499 0 0010.5 0zm1.5 4.75a1 1 0 11-2 0 1 1 0 012 0z";
+// Octicon database-16.
+const DATABASE = "M1 3.5c0-.626.292-1.165.7-1.59.406-.422.956-.767 1.579-1.041C4.525.32 6.195 0 8 0c1.805 0 3.475.32 4.722.869.622.274 1.172.62 1.578 1.04.408.426.7.965.7 1.591v9c0 .626-.292 1.165-.7 1.59-.406.422-.956.767-1.579 1.041C11.476 15.68 9.806 16 8 16c-1.805 0-3.475-.32-4.721-.869-.623-.274-1.173-.62-1.579-1.04-.408-.426-.7-.965-.7-1.591Zm1.5 0c0 .133.058.318.282.551.227.237.591.483 1.101.707C4.898 5.205 6.353 5.5 8 5.5c1.646 0 3.101-.295 4.118-.742.508-.224.873-.471 1.1-.708.224-.232.282-.417.282-.55 0-.133-.058-.318-.282-.551-.227-.237-.591-.483-1.101-.707C11.102 1.795 9.647 1.5 8 1.5c-1.646 0-3.101.295-4.118.742-.508.224-.873.471-1.1.708-.224.232-.282.417-.282.55Zm0 4.5c0 .133.058.318.282.551.227.237.591.483 1.101.707C4.898 9.705 6.353 10 8 10c1.646 0 3.101-.295 4.118-.742.508-.224.873-.471 1.1-.708.224-.232.282-.417.282-.55V5.724c-.241.15-.503.286-.778.407C11.475 6.68 9.805 7 8 7c-1.805 0-3.475-.32-4.721-.869a6.15 6.15 0 0 1-.779-.407Zm0 2.225V12.5c0 .133.058.318.282.55.227.237.592.484 1.1.708 1.016.447 2.471.742 4.118.742 1.647 0 3.102-.295 4.117-.742.51-.224.874-.47 1.101-.707.224-.233.282-.418.282-.551v-2.275c-.241.15-.503.285-.778.406-1.247.549-2.917.869-4.722.869-1.805 0-3.475-.32-4.721-.869a6.327 6.327 0 0 1-.779-.406Z";
 const MERGE = "M5.45 5.154A4.25 4.25 0 0 0 9.25 9.25v2.378a2.251 2.251 0 1 1-1.5 0V9.25A2.75 2.75 0 0 1 5.45 6.659l-.776-.776a.75.75 0 0 1 1.06-1.06l.716.716v-.385zm.01 5.096a.75.75 0 1 0-1.5 0 .75.75 0 0 0 1.5 0zM9.25 5.5a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5zm0-3a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5z";
 
 /** Normalize free text into a lowercase-kebab topic slug (server-validated too). */
@@ -2294,7 +2297,114 @@ function MergePolicySection({
 
 // ── Main export ───────────────────────────────────────────────────────────────
 
-type SectionKey = "general" | "topics" | "collaborators" | "pulls" | "branches" | "tags" | "labels" | "webhooks" | "deploy-keys" | "danger";
+// ── Git LFS (#305) ────────────────────────────────────────────────────────────
+
+const plural = (n: number, one: string, many: string) => `${n.toLocaleString()} ${n === 1 ? one : many}`;
+
+const notice = (text: string) => (
+  <p className="text-fh-sm text-fh-fg-muted rounded-md border border-fh-border bg-fh-surface px-4 py-3">{text}</p>
+);
+
+function LfsSection({ token, handle, repoName, isOwner }: { token: string; handle: string; repoName: string; isOwner: boolean }) {
+  const [storage, setStorage] = useState<RepoLfsStorage | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!isOwner) return;
+    getRepoLfsStorage(token, handle, repoName)
+      .then(setStorage)
+      .catch((err) => setError(err instanceof Error ? err.message : "Couldn't load this repository's storage"));
+  }, [token, handle, repoName, isOwner]);
+
+  const header = (
+    <SectionHeader
+      title="Git LFS"
+      description="Large files, such as models, Photoshop files and audio, kept in Git LFS instead of in the repository's history."
+    />
+  );
+  if (!isOwner) return <div>{header}{notice("Only the repository's admins can see its storage.")}</div>;
+  if (error) return <div>{header}{notice(error)}</div>;
+  if (!storage) {
+    return (
+      <div>
+        {header}
+        <div className="bg-fh-surface border border-fh-border rounded-md divide-y divide-fh-border" aria-busy="true">
+          {[0, 1, 2].map((i) => (
+            <div key={i} className="px-4 py-3"><Skeleton className="h-4 w-2/3" /></div>
+          ))}
+        </div>
+      </div>
+    );
+  }
+
+  return <div data-testid="lfs-settings">{header}<LfsStorageView storage={storage} handle={handle} /></div>;
+}
+
+/** The storage numbers themselves, once loaded. */
+export function LfsStorageView({ storage, handle }: { storage: RepoLfsStorage; handle: string }) {
+  const { repo, owner } = storage;
+  const quotaBytes = owner.quotaBytes;
+  const pct = quotaBytes ? Math.min(100, (owner.bytes / quotaBytes) * 100) : 0;
+  return (
+    <>
+      {!storage.enabled && <div className="mb-4">{notice("Git LFS is turned off on this server: pushes of LFS files are refused.")}</div>}
+      <div className="bg-fh-surface border border-fh-border rounded-md">
+        <dl className="divide-y divide-fh-border">
+          <InfoRow label="This repository">
+            <span className="text-fh-fg">
+              {repo.objects === 0 ? "No files in Git LFS yet" : `${plural(repo.objects, "file", "files")} · ${formatBytes(repo.bytes)}`}
+            </span>
+            {repo.inheritedObjects > 0 && (
+              <p className="text-fh-sm mt-1">
+                {plural(repo.inheritedObjects, "file", "files")} ({formatBytes(repo.inheritedBytes)}) came with the fork: they're
+                shared with the repository this one was forked from, and don't count toward the storage below.
+              </p>
+            )}
+          </InfoRow>
+          <InfoRow label="Storage used">
+            {quotaBytes === null ? (
+              <span>
+                <span className="text-fh-fg">{formatBytes(owner.bytes)}</span> across {handle}'s repositories. This server sets no limit.
+              </span>
+            ) : (
+              <div>
+                <p>
+                  <span className="text-fh-fg">{formatBytes(owner.bytes)}</span> of {formatBytes(quotaBytes)} used across {handle}'s
+                  repositories
+                </p>
+                <div
+                  className="mt-2 h-2 max-w-sm rounded-full bg-fh-surface-muted overflow-hidden"
+                  role="progressbar"
+                  aria-label="Git LFS storage used"
+                  aria-valuenow={Math.round(pct)}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                >
+                  <div
+                    className={cx(
+                      "h-full rounded-full",
+                      pct >= 100 ? "bg-fh-danger-emphasis" : pct >= 80 ? "bg-fh-warning-emphasis" : "bg-fh-accent-emphasis",
+                    )}
+                    style={{ width: `${pct}%` }}
+                  />
+                </div>
+                {pct >= 100 && <p className="text-fh-sm text-fh-danger-fg mt-2">Full: pushes that add LFS files are refused until some are removed.</p>}
+              </div>
+            )}
+          </InfoRow>
+          <InfoRow label="Largest file">{formatBytes(storage.maxObjectBytes)}</InfoRow>
+        </dl>
+      </div>
+      <p className="text-fh-sm text-fh-fg-muted mt-3">
+        To keep a kind of file in Git LFS, run{" "}
+        <code className="font-mono text-fh-xs bg-fh-surface-muted rounded px-1.5 py-0.5">git lfs track "*.glb"</code> in a clone,
+        then commit and push as usual. A file no repository uses any more is deleted a day later.
+      </p>
+    </>
+  );
+}
+
+type SectionKey = "general" | "topics" | "collaborators" | "pulls" | "branches" | "tags" | "labels" | "webhooks" | "deploy-keys" | "lfs" | "danger";
 
 export function RepoSettingsTab({ token, handle, repoName, canAdmin }: Props) {
   const [section, setSection] = useState<SectionKey>("general");
@@ -2313,6 +2423,7 @@ export function RepoSettingsTab({ token, handle, repoName, canAdmin }: Props) {
     { key: "labels", label: "Labels", icon: LABEL },
     { key: "webhooks", label: "Webhooks", icon: WEBHOOK },
     { key: "deploy-keys", label: "Deploy keys", icon: KEY },
+    { key: "lfs", label: "Git LFS", icon: DATABASE },
     { key: "danger", label: "Danger zone", icon: ALERT, danger: true },
   ];
 
@@ -2375,6 +2486,7 @@ export function RepoSettingsTab({ token, handle, repoName, canAdmin }: Props) {
         {section === "labels" && <LabelsSection token={token} handle={handle} repoName={repoName} />}
         {section === "webhooks" && <WebhooksSection token={token} handle={handle} repoName={repoName} />}
         {section === "deploy-keys" && <DeployKeysSection token={token} handle={handle} repoName={repoName} isOwner={isOwner} />}
+        {section === "lfs" && <LfsSection token={token} handle={handle} repoName={repoName} isOwner={isOwner} />}
         {section === "danger" && <DangerSection token={token} handle={handle} repoName={repoName} fullName={fullName} isOwner={isOwner} />}
       </div>
     </div>
