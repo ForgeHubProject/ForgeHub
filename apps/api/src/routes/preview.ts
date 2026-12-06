@@ -5,11 +5,11 @@ import { readBlobAsBuffer, statBlob } from "../git-utils.js";
 import { handlerBuild } from "../fhr/manifest.js";
 import { ByteCache, ifNoneMatchHits } from "../fhr/byte-cache.js";
 import {
-  OFFICIAL_WASM_MAX_BYTES,
   officialHandlerId,
   officialPreviewType,
   officialWasmPreview,
 } from "../fhr/official-handlers.js";
+import { handlerMaxBytes } from "../fhr/limits.js";
 
 // A handler's preview of one file at a commit (FHR SPEC §7 `preview`): what a
 // renderer draws for a format the browser cannot draw from its own bytes. The
@@ -68,12 +68,12 @@ export async function previewRoutes(app: FastifyInstance) {
       }
       // The handler takes whole buffers (FHR #74), so this route is capped where
       // every wasm call is. 413 names the real reason and the real size.
-      if (stat.size > OFFICIAL_WASM_MAX_BYTES) {
+      if (stat.size > handlerMaxBytes()) {
         return reply.status(413).send({
           error: "File too large to preview",
           path: filePath,
           size: stat.size,
-          limit: OFFICIAL_WASM_MAX_BYTES,
+          limit: handlerMaxBytes(),
         });
       }
 

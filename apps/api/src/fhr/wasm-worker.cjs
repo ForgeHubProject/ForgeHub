@@ -29,6 +29,7 @@ async function goApi(module) {
   if (!key) throw new Error("wasm registered no diff() global");
   const go_ = globalThis[key];
   return {
+    memoryBytes: () => instance.exports.mem.buffer.byteLength,
     info: go_.info,
     diff: go_.diff,
     // {blob: base64, conflicts?} JSON string out.
@@ -62,6 +63,7 @@ async function fhr1Api(module) {
     }
   };
   return {
+    memoryBytes: call.memoryBytes,
     info: () => json(() => call("info").result),
     diff: (base, head) => json(() => call("diff", [base, head]).result),
     // The merged blob comes back raw (no base64), beside the conflicts JSON.
@@ -85,6 +87,19 @@ function postBytes(msg, bytes) {
   // A view into a larger buffer can't be transferred alone; copy it out first.
   const own = bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength ? bytes : bytes.slice();
   parentPort.postMessage({ ...msg, bytes: own }, [own.buffer]);
+}
+
+/**
+ * The handler's memory after a call. A wasm module's memory never shrinks, so
+ * one large file leaves it at that size; the runtime reads this to decide
+ * whether to replace the worker and give the memory back.
+ */
+function memoryOf(api) {
+  try {
+    return api && typeof api.memoryBytes === "function" ? api.memoryBytes() : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 (async () => {
@@ -128,36 +143,37 @@ function postBytes(msg, bytes) {
       try {
         if (msg.type === "diff") {
           // Uint8Arrays in, JSON string out.
-          parentPort.postMessage({ type: "result", id: msg.id, raw: api.diff(msg.base, msg.head) });
+          const raw = api.diff(msg.base, msg.head);
+          parentPort.postMessage({ type: "result", id: msg.id, memoryBytes: memoryOf(api), raw });
         } else if (msg.type === "merge") {
           const { raw, bytes } = api.merge(msg.base, msg.ours, msg.theirs);
-          if (bytes) postBytes({ type: "result", id: msg.id, raw }, bytes);
-          else parentPort.postMessage({ type: "result", id: msg.id, raw });
+          if (bytes) postBytes({ type: "result", id: msg.id, memoryBytes: memoryOf(api), raw }, bytes);
+          else parentPort.postMessage({ type: "result", id: msg.id, memoryBytes: memoryOf(api), raw });
         } else if (msg.type === "preview") {
           if (!previewType) throw new Error("handler has no preview");
           // Uint8Array in; {mediaType, blob: Uint8Array} or {error} out.
           const out = api.preview(msg.blob);
           if (out.error) throw new Error(out.error);
-          postBytes({ type: "result", id: msg.id, mediaType: out.mediaType }, out.blob);
+          postBytes({ type: "result", id: msg.id, memoryBytes: memoryOf(api), mediaType: out.mediaType }, out.blob);
         } else if (msg.type === "import") {
           if (!canImport) throw new Error("handler cannot import");
           // Uint8Array in; {mediaType, blob: Uint8Array (a GLB)} or {error} out.
           const out = api.import(msg.blob);
           if (out.error) throw new Error(out.error);
-          postBytes({ type: "result", id: msg.id, mediaType: out.mediaType }, out.blob);
+          postBytes({ type: "result", id: msg.id, memoryBytes: memoryOf(api), mediaType: out.mediaType }, out.blob);
         } else if (msg.type === "export") {
           if (!canExport) throw new Error("handler cannot export");
           // A GLB Uint8Array and the target extension in; {blob: Uint8Array} or {error} out.
           const out = api.export(msg.blob, msg.format);
           if (out.error) throw new Error(out.error);
-          postBytes({ type: "result", id: msg.id }, out.blob);
+          postBytes({ type: "result", id: msg.id, memoryBytes: memoryOf(api) }, out.blob);
         }
       } catch (e) {
         // A trap means the module crashed mid-call and its memory is in an
         // unknown state: say so, and the runtime drops this worker, so the
         // next call starts a fresh instance.
         const crashed = e instanceof WebAssembly.RuntimeError;
-        parentPort.postMessage({ type: "result", id: msg.id, error: String((e && e.message) || e), crashed });
+        parentPort.postMessage({ type: "result", id: msg.id, memoryBytes: memoryOf(api), error: String((e && e.message) || e), crashed });
       }
     });
 

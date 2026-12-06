@@ -29,19 +29,18 @@ export function isComputeTier(v: unknown): v is ComputeTier {
 // ─── capability detection (Tier B) ──────────────────────────────────────────────
 
 /**
- * Per-blob ceiling above which Tier B is withheld entirely. Unpinned from the
- * server's MAX_WASM_BYTES (issue #185, #177 closed): browserWasm.ts now runs
- * the wasm call in a Worker it can terminate on timeout, the same shape as the
- * server's own worker, so the "the browser can't kill a hung call" reason that
- * pinned this to the server's number no longer applies.
+ * Per-blob ceiling above which Tier B is withheld entirely: the reader's own
+ * machine, at their own consent, takes far more than the server's limit (the
+ * API's FORGEHUB_HANDLER_MAX_BYTES, 32 MiB by default). browserWasm.ts runs
+ * the call in a Worker it terminates on timeout (#177), so a file that is too
+ * slow costs the reader a wait, not a frozen tab.
  *
- * This value is a conservative bump, not the measured ceiling SPEC-RENDERING
- * open question 3 floats (a 200 MB combined budget): that number wants real
- * browser memory profiling across representative 50–200 MB scenes, which
- * hasn't been run yet. Treat this as "big enough that the worker port alone
- * unblocks most real files" pending that measurement, not as the final answer.
+ * 100 MiB per revision is SPEC-RENDERING open question 3's 200 MB combined,
+ * now measured (FHR#74): the glTF handler diffs a 100 MB pair in ~2-5 s and
+ * ~0.8-1.3 GB of worker memory, inside BROWSER_WASM_TIMEOUT_MS. Above it the
+ * card still offers `forge diff --web`, which has no ceiling.
  */
-export const TIER_B_MAX_BLOB_BYTES = 32 * 1024 * 1024;
+export const TIER_B_MAX_BLOB_BYTES = 100 * 1024 * 1024;
 
 /** Tier-S latency past which the reactive "render on your machine?" nudge shows. */
 export const TIER_S_SLOW_MS = 4000;

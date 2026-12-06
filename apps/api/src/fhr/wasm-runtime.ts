@@ -79,10 +79,67 @@ function parseMergeOutput(raw: string, handlerId: string, bytes?: Uint8Array): W
 }
 
 const DEFAULT_WORKER = fileURLToPath(new URL("./wasm-worker.cjs", import.meta.url));
-const DEFAULT_TIMEOUT_MS = Number(process.env["FHR_WASM_TIMEOUT_MS"] ?? 5000);
+const DEFAULT_TIMEOUT_MS = 5000;
 
+/**
+ * FHR_WASM_TIMEOUT_MS, or 5 s. Blank (as a compose file passes an unset
+ * variable) or not a whole number above 0 means the default: read as a number,
+ * "" would be a 0 ms timeout that fails every call.
+ */
+function timeoutFromEnv(): number {
+  const raw = process.env["FHR_WASM_TIMEOUT_MS"]?.trim();
+  if (!raw) return DEFAULT_TIMEOUT_MS;
+  const n = Number(raw);
+  if (Number.isSafeInteger(n) && n > 0) return n;
+  console.warn(`[fhr] ignoring FHR_WASM_TIMEOUT_MS=${JSON.stringify(raw)}: expected milliseconds above 0. Using ${DEFAULT_TIMEOUT_MS}.`);
+  return DEFAULT_TIMEOUT_MS;
+}
+
+/**
+ * A worker whose handler memory has grown past this is replaced after its call.
+ * A wasm module's memory never shrinks, and without this one large model would
+ * leave its handler holding that much until the API restarts. Measured on the
+ * glTF handler (FHR#74): an 8 MB pair leaves ~40 MiB, 16 MB ~70 MiB, 32 MB
+ * 200-330 MiB. A fresh worker costs ~60 ms, so files up to ~16 MB keep theirs.
+ */
+export const RECYCLE_MEMORY_BYTES = 128 * 1024 * 1024;
+
+/**
+ * The most input bytes that may wait for one handler. The calls are run one at
+ * a time, and the waiting ones hold their files in memory; past this a call is
+ * refused (WasmBusyError) rather than queued.
+ */
+export const MAX_QUEUED_BYTES = 256 * 1024 * 1024;
+
+/** A call that ran past the timeout; its worker was stopped. */
+export class WasmTimeoutError extends Error {
+  constructor(
+    readonly handlerId: string,
+    readonly timeoutMs: number,
+    what: string,
+  ) {
+    super(`wasm ${handlerId}: ${what} timed out after ${timeoutMs}ms`);
+    this.name = "WasmTimeoutError";
+  }
+}
+
+/** Refused without running: too much is already waiting for this handler. */
+export class WasmBusyError extends Error {
+  constructor(readonly handlerId: string) {
+    super(`wasm ${handlerId}: too many files are waiting for this handler`);
+    this.name = "WasmBusyError";
+  }
+}
+
+type CallKind = "diff" | "merge" | "preview" | "import" | "export";
 type WorkerResult = { raw?: string; bytes?: Uint8Array; mediaType?: string };
-type Pending = { resolve: (r: WorkerResult) => void; reject: (e: Error) => void; timer: NodeJS.Timeout };
+type Job = {
+  what: CallKind;
+  payload: Record<string, Buffer | string>;
+  bytes: number;
+  resolve: (r: WorkerResult) => void;
+  reject: (e: Error) => void;
+};
 
 /** Parse a wasm handler's JSON diff output into a StructuredDiff. */
 function parseDiffOutput(raw: string, handlerId: string): StructuredDiff {
@@ -97,20 +154,33 @@ function parseDiffOutput(raw: string, handlerId: string): StructuredDiff {
   return { version: "1.0", format: obj.format ?? handlerId, changes: obj.changes ?? [] };
 }
 
+const payloadBytes = (payload: Record<string, Buffer | string>) =>
+  Object.values(payload).reduce((n, v) => n + (typeof v === "string" ? 0 : v.byteLength), 0);
+
 /**
- * Runs an official FHR wasm handler in a Worker thread. Each diff() is bounded
- * by a timeout; a call that overruns terminates the worker (a synchronous wasm
- * call cannot be interrupted otherwise) and rejects, and the next call
- * transparently respawns the worker. Instances are reused across calls.
+ * Runs an official FHR wasm handler in a Worker thread, one call at a time.
+ *
+ * - Each call is bounded by a timeout that starts when the worker is handed
+ *   the call, so a call waiting behind a large one keeps its whole budget. A
+ *   call that overruns terminates the worker (a synchronous wasm call cannot be
+ *   interrupted otherwise) and rejects; the calls waiting behind it run on a
+ *   fresh worker.
+ * - After each call the worker reports its memory; past RECYCLE_MEMORY_BYTES
+ *   it is replaced, so one large file doesn't keep its memory forever.
+ * - Calls wait in this thread, not in the worker's message queue, and at most
+ *   MAX_QUEUED_BYTES of input waits at once.
+ *
+ * Instances are reused across calls.
  */
 class WasmWorkerHandler implements WasmHandler {
   private worker: Worker | null = null;
   private readyP: Promise<void> | null = null;
-  private pending = new Map<number, Pending>();
   private seq = 0;
-  // Calls between entering call() and settling, including those still waiting
-  // for the worker to spawn — what retire() waits out.
-  private active = 0;
+  private queue: Job[] = [];
+  private queuedBytes = 0;
+  /** A call has left the queue and not settled: spawning a worker for it, or running. */
+  private running = false;
+  private inFlight: { id: number; job: Job; timer: NodeJS.Timeout } | null = null;
   private retired = false;
   semanticMerge = false;
   previewType: string | null = null;
@@ -125,6 +195,8 @@ class WasmWorkerHandler implements WasmHandler {
     private readonly workerPath: string,
     private readonly timeoutMs: number,
     private readonly onLog: (line: string) => void,
+    private readonly recycleBytes: number,
+    private readonly maxQueuedBytes: number,
   ) {}
 
   private spawn(): Promise<void> {
@@ -148,6 +220,7 @@ class WasmWorkerHandler implements WasmHandler {
         abi?: WasmAbi;
         line?: string;
         crashed?: boolean;
+        memoryBytes?: number;
       }) => {
         if (msg.type === "log") {
           this.onLog(msg.line ?? "");
@@ -162,43 +235,44 @@ class WasmWorkerHandler implements WasmHandler {
           resolveReady();
         } else if (msg.type === "init-error") {
           rejectReady(new Error(`wasm ${this.handlerId} init: ${msg.error}`));
-        } else if (msg.type === "result" && msg.id !== undefined) {
-          const p = this.pending.get(msg.id);
-          if (p) {
-            clearTimeout(p.timer);
-            this.pending.delete(msg.id);
-            if (msg.error) p.reject(new Error(`wasm ${this.handlerId}: ${msg.error}`));
-            else p.resolve({ raw: msg.raw, bytes: msg.bytes, mediaType: msg.mediaType });
-          }
-          // The handler crashed: its memory can't be trusted, so this worker
-          // goes now, before another call reaches it; the next call respawns.
-          if (msg.crashed && this.worker === worker) {
-            this.fail(new Error(`wasm ${this.handlerId}: the handler crashed (${msg.error})`));
-          }
+        } else if (msg.type === "result" && this.worker === worker) {
+          const call = this.inFlight;
+          if (!call || call.id !== msg.id) return;
+          clearTimeout(call.timer);
+          this.inFlight = null;
+          // A crash leaves the handler's memory in an unknown state, and a large
+          // call leaves it big: either way this worker goes before the next call.
+          if (msg.crashed || (msg.memoryBytes ?? 0) > this.recycleBytes) this.stop();
+          this.finish(() =>
+            msg.error
+              ? call.job.reject(new Error(`wasm ${this.handlerId}: ${msg.error}`))
+              : call.job.resolve({ raw: msg.raw, bytes: msg.bytes, mediaType: msg.mediaType }),
+          );
         }
       });
       worker.on("error", (err) => {
         if (!ready) rejectReady(err);
         // Only act if this is still the live worker — a terminated worker's late
         // error/exit must not tear down a freshly respawned replacement.
-        if (this.worker === worker) this.fail(err);
+        if (this.worker === worker) this.lost(err);
       });
       worker.on("exit", (code) => {
         if (code !== 0 && this.worker === worker) {
-          this.fail(new Error(`wasm ${this.handlerId}: worker exited with code ${code}`));
+          this.lost(new Error(`wasm ${this.handlerId}: worker exited with code ${code}`));
         }
       });
     });
   }
 
-  /** Reject all in-flight calls and tear the worker down so the next call respawns. */
-  private fail(err: Error): void {
-    for (const p of this.pending.values()) {
-      clearTimeout(p.timer);
-      p.reject(err);
-    }
-    this.pending.clear();
+  /** The worker died: the call it was running fails, and the next one respawns it. */
+  private lost(err: Error): void {
+    const call = this.inFlight;
+    this.inFlight = null;
     this.stop();
+    if (call) {
+      clearTimeout(call.timer);
+      this.finish(() => call.job.reject(err));
+    }
   }
 
   /** Tear the worker down; the next call respawns it. */
@@ -212,7 +286,7 @@ class WasmWorkerHandler implements WasmHandler {
 
   retire(): void {
     this.retired = true;
-    if (this.active === 0) this.stop();
+    if (!this.running && this.queue.length === 0) this.stop();
   }
 
   private ensure(): Promise<void> {
@@ -220,30 +294,67 @@ class WasmWorkerHandler implements WasmHandler {
     return this.readyP;
   }
 
-  /** One bounded call into the worker; a call that overruns kills the worker. */
-  private async call(what: "diff" | "merge" | "preview" | "import" | "export", payload: Record<string, Buffer | string>): Promise<WorkerResult> {
-    this.active++;
-    try {
-      await this.ensure();
-      const worker = this.worker;
-      if (!worker) throw new Error(`wasm ${this.handlerId}: worker unavailable`);
-
-      return await new Promise<WorkerResult>((resolve, reject) => {
-        const id = ++this.seq;
-        const timer = setTimeout(() => {
-          this.pending.delete(id);
-          // Hung call: kill the worker so it can't wedge future calls; next call respawns.
-          const err = new Error(`wasm ${this.handlerId}: ${what} timed out after ${this.timeoutMs}ms`);
-          this.fail(err);
-          reject(err);
-        }, this.timeoutMs);
-        this.pending.set(id, { resolve, reject, timer });
-        worker.postMessage({ type: what, id, ...payload });
-      });
-    } finally {
-      // A retired build keeps no idle worker around.
-      if (--this.active === 0 && this.retired) this.stop();
+  /** Queue one call; it runs when the calls before it have. */
+  private call(what: CallKind, payload: Record<string, Buffer | string>): Promise<WorkerResult> {
+    const bytes = payloadBytes(payload);
+    // A call that would wait is refused when too much is waiting already. One
+    // that runs at once is never refused: the size cap bounds it (limits.ts).
+    if ((this.running || this.queue.length > 0) && this.queuedBytes + bytes > this.maxQueuedBytes) {
+      return Promise.reject(new WasmBusyError(this.handlerId));
     }
+    return new Promise<WorkerResult>((resolve, reject) => {
+      this.queue.push({ what, payload, bytes, resolve, reject });
+      this.queuedBytes += bytes;
+      this.next();
+    });
+  }
+
+  /** Start the next waiting call, if none is running. */
+  private next(): void {
+    if (this.running) return;
+    const job = this.queue.shift();
+    if (!job) {
+      // A retired build keeps no idle worker around.
+      if (this.retired) this.stop();
+      return;
+    }
+    this.queuedBytes -= job.bytes;
+    this.running = true;
+    this.ensure().then(
+      () => this.dispatch(job),
+      (err: unknown) => {
+        // The worker never got ready: drop it, so the next call tries a new one.
+        this.stop();
+        this.finish(() => job.reject(err instanceof Error ? err : new Error(String(err))));
+      },
+    );
+  }
+
+  /** Hand one call to the worker; its timeout starts now. */
+  private dispatch(job: Job): void {
+    const worker = this.worker;
+    if (!worker) {
+      this.finish(() => job.reject(new Error(`wasm ${this.handlerId}: worker unavailable`)));
+      return;
+    }
+    const id = ++this.seq;
+    const timer = setTimeout(() => {
+      if (this.inFlight?.id !== id) return;
+      this.inFlight = null;
+      // Hung call: kill the worker so it can't wedge the calls behind it.
+      this.stop();
+      this.finish(() => job.reject(new WasmTimeoutError(this.handlerId, this.timeoutMs, job.what)));
+    }, this.timeoutMs);
+    this.inFlight = { id, job, timer };
+    worker.postMessage({ type: job.what, id, ...job.payload });
+  }
+
+  /** The running call is done: settle it, then start the next. */
+  private finish(settle: () => void): void {
+    this.running = false;
+    if (this.retired && this.queue.length === 0) this.stop();
+    settle();
+    this.next();
   }
 
   async diff(base: Buffer, head: Buffer): Promise<StructuredDiff> {
@@ -283,6 +394,10 @@ export type InstantiateOptions = {
   timeoutMs?: number;
   /** Lines an fhr-wasm-1 module writes to stdout/stderr (a crash's trace, say). Default: the API's stderr. */
   onLog?: (line: string) => void;
+  /** Replace the worker after a call that leaves its memory above this. Default RECYCLE_MEMORY_BYTES. */
+  recycleBytes?: number;
+  /** Refuse a call when this much input is already waiting. Default MAX_QUEUED_BYTES. */
+  maxQueuedBytes?: number;
 };
 
 /**
@@ -305,8 +420,10 @@ export async function instantiateWasmHandler(
     bytes,
     handlerId,
     opts.workerPath ?? DEFAULT_WORKER,
-    opts.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+    opts.timeoutMs ?? timeoutFromEnv(),
     opts.onLog ?? ((line) => process.stderr.write(`[wasm ${handlerId}] ${line}\n`)),
+    opts.recycleBytes ?? RECYCLE_MEMORY_BYTES,
+    opts.maxQueuedBytes ?? MAX_QUEUED_BYTES,
   );
   // Surface init failures now (spawn + wait for "ready") so official-handlers
   // can cache null and fall back rather than failing on first diff.

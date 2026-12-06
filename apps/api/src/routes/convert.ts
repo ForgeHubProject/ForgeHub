@@ -5,12 +5,12 @@ import { readBlobAsBuffer, statBlob } from "../git-utils.js";
 import { handlerBuild } from "../fhr/manifest.js";
 import { ByteCache, ifNoneMatchHits } from "../fhr/byte-cache.js";
 import {
-  OFFICIAL_WASM_MAX_BYTES,
   normalizeExt,
   officialConvertFormats,
   officialHandlerId,
   officialWasmConvert,
 } from "../fhr/official-handlers.js";
+import { handlerMaxBytes } from "../fhr/limits.js";
 
 // Transcoding a 3D file to another format (FHR SPEC §7 `import` / `export`):
 //
@@ -98,12 +98,12 @@ export async function convertRoutes(app: FastifyInstance) {
           return reply.status(500).send({ error: "Failed to read file content at this commit" });
       }
       // The handlers take whole buffers (FHR #74): refuse before reading the blob.
-      if (stat.size > OFFICIAL_WASM_MAX_BYTES) {
+      if (stat.size > handlerMaxBytes()) {
         return reply.status(413).send({
           error: "File too large to convert",
           path: filePath,
           size: stat.size,
-          limit: OFFICIAL_WASM_MAX_BYTES,
+          limit: handlerMaxBytes(),
         });
       }
 

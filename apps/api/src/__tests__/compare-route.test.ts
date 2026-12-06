@@ -116,9 +116,11 @@ let headSha: string;
 let bigBaseSha: string;
 let bigHeadSha: string;
 
-// Past the buffer the wasm diff engine is bound by, so the blob fast path
+// Past the handler limit (fhr/limits.ts, set low here), so the blob fast path
 // cannot run for this file. See the over-cap fall-through test below.
-const OVERSIZE_BYTES = 10 * 1024 * 1024 + 1;
+const LIMIT_BYTES = 1024 * 1024;
+const OVERSIZE_BYTES = LIMIT_BYTES + 1;
+const limitBefore = process.env["FORGEHUB_HANDLER_MAX_BYTES"];
 
 const MOCK_REPO = {
   id: "repo-1",
@@ -150,6 +152,7 @@ function installSnapshots(fixtures: SnapFixture[]) {
 }
 
 beforeAll(async () => {
+  process.env["FORGEHUB_HANDLER_MAX_BYTES"] = String(LIMIT_BYTES);
   repo = await createTestRepo("test/compare-route.git");
   baseSha = await makeCommit(
     repo.workDir,
@@ -171,6 +174,8 @@ beforeAll(async () => {
 }, 30_000);
 
 afterAll(async () => {
+  if (limitBefore === undefined) delete process.env["FORGEHUB_HANDLER_MAX_BYTES"];
+  else process.env["FORGEHUB_HANDLER_MAX_BYTES"] = limitBefore;
   __resetManifest();
   await repo.cleanup();
   await app.close();

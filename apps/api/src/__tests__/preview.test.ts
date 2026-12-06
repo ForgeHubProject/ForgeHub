@@ -79,7 +79,11 @@ const MOCK_REPO = {
   collaborators: [],
 };
 
+const LIMIT_BYTES = 1024 * 1024;
+const limitBefore = process.env["FORGEHUB_HANDLER_MAX_BYTES"];
+
 beforeAll(async () => {
+  process.env["FORGEHUB_HANDLER_MAX_BYTES"] = String(LIMIT_BYTES);
   repo = await createTestRepo("test/preview.git");
   // .obj is deliberately NOT opted in: viewing is not scoped to .forge/formats.
   sha = await makeCommit(
@@ -93,14 +97,16 @@ beforeAll(async () => {
     },
     "models",
   );
-  // One byte past the 8 MiB a wasm handler call may take.
-  bigSha = await makeCommit(repo.workDir, { "big.obj": "#".repeat(8 * 1024 * 1024 + 1) }, "a big model");
+  // One byte past the handler limit (fhr/limits.ts), set low for the test.
+  bigSha = await makeCommit(repo.workDir, { "big.obj": "#".repeat(LIMIT_BYTES + 1) }, "a big model");
   MOCK_REPO.storageKey = repo.storageKey;
   __setManifestForTests(MANIFEST);
   app = await createTestServer();
 }, 30_000);
 
 afterAll(async () => {
+  if (limitBefore === undefined) delete process.env["FORGEHUB_HANDLER_MAX_BYTES"];
+  else process.env["FORGEHUB_HANDLER_MAX_BYTES"] = limitBefore;
   __resetManifest();
   __resetOfficialHandlers();
   await repo.cleanup();
@@ -169,7 +175,7 @@ describe("GET /repos/:handle/:name/preview", () => {
   it("refuses a blob over the handler limit with the real size, without reading it", async () => {
     const res = await get(`path=big.obj&sha=${bigSha}`);
     expect(res.statusCode).toBe(413);
-    expect(res.json()).toMatchObject({ size: 8 * 1024 * 1024 + 1, limit: 8 * 1024 * 1024 });
+    expect(res.json()).toMatchObject({ size: LIMIT_BYTES + 1, limit: LIMIT_BYTES });
     expect(objPreviews).toHaveLength(0);
   });
 

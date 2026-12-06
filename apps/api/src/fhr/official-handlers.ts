@@ -1,6 +1,13 @@
 import { extname } from "node:path";
 import type { StructuredDiff } from "../handlers/types.js";
-import { instantiateWasmHandler, type WasmConflict, type WasmHandler } from "./wasm-runtime.js";
+import {
+  instantiateWasmHandler,
+  WasmBusyError,
+  WasmTimeoutError,
+  type WasmConflict,
+  type WasmHandler,
+} from "./wasm-runtime.js";
+import { formatSize, handlerMaxBytes } from "./limits.js";
 import { handlerBuild, officialFormats } from "./manifest.js";
 import { fetchCandidate, wasmCandidates, type WasmCandidate } from "./wasm-assets.js";
 
@@ -12,10 +19,9 @@ import { fetchCandidate, wasmCandidates, type WasmCandidate } from "./wasm-asset
 // points at would be executing untrusted code on the server on behalf of every
 // viewer — so ForgeHub is "forge as a client," pinned to the official registry.
 
-// Never run wasm on very large blobs: a synchronous wasm call can't be
-// interrupted from JS, so an oversized/crafted input is a DoS risk. Above this
-// the caller returns null (→ 503) rather than running the handler.
-const MAX_WASM_BYTES = 8 * 1024 * 1024;
+// How large a file a handler is given is limits.ts's handlerMaxBytes(): the
+// same number the routes read blobs up to, so a file over it is refused once,
+// with its size, and never read only to be turned away here.
 
 /** The official handler id for an extension, or null. Manifest-driven. */
 export async function officialHandlerId(ext: string): Promise<string | null> {
@@ -138,12 +144,51 @@ async function officialHandlerFor(
   }
 }
 
+/** Why a semantic diff did or didn't come back. */
+export type OfficialDiffOutcome =
+  | ({ kind: "ok" } & OfficialDiffResult)
+  /** No official handler can run it: not opted in, not official, the build unreachable, or it refused the input. */
+  | { kind: "unavailable" }
+  /** A side is over handlerMaxBytes(). */
+  | { kind: "too-large"; size: number; limit: number }
+  /** The handler ran past its timeout. */
+  | { kind: "timed-out"; timeoutMs: number }
+  /** Too much is already waiting for this handler; nothing ran. */
+  | { kind: "busy" };
+
 /**
  * Compute a diff for a file using the official wasm handler the manifest maps
- * its extension to, or return null when no official handler can run it (not
- * opted in, not official, oversized, or the wasm build is unreachable/rejects).
- * The caller treats null as "unavailable" (503) — there is no built-in fallback
- * on this path (#74). Scoped to the repo's opted-in extensions.
+ * its extension to, saying why when it can't. There is no built-in fallback on
+ * this path (#74). Scoped to the repo's opted-in extensions.
+ */
+export async function officialWasmDiffOutcome(
+  filePath: string,
+  activeExts: Set<string>,
+  base: Buffer,
+  head: Buffer,
+  deps: OfficialHandlerDeps = defaultDeps,
+): Promise<OfficialDiffOutcome> {
+  const limit = handlerMaxBytes();
+  const size = Math.max(base.length, head.length);
+  if (size > limit) return { kind: "too-large", size, limit };
+  const official = await officialHandlerFor(filePath, activeExts, deps);
+  if (!official) return { kind: "unavailable" };
+
+  try {
+    const diff = await official.handler.diff(base, head);
+    const preview = official.handler.previewType ?? undefined;
+    return { kind: "ok", diff, handlerId: official.handlerId, ...(preview ? { preview } : {}) };
+  } catch (e) {
+    if (e instanceof WasmTimeoutError) return { kind: "timed-out", timeoutMs: e.timeoutMs };
+    if (e instanceof WasmBusyError) return { kind: "busy" };
+    // Malformed input the wasm rejects — unavailable, no local fallback (#74).
+    return { kind: "unavailable" };
+  }
+}
+
+/**
+ * officialWasmDiffOutcome for callers that only need the diff: null whenever
+ * there is none, whatever the reason.
  */
 export async function officialWasmDiff(
   filePath: string,
@@ -152,18 +197,10 @@ export async function officialWasmDiff(
   head: Buffer,
   deps: OfficialHandlerDeps = defaultDeps,
 ): Promise<OfficialDiffResult | null> {
-  if (base.length > MAX_WASM_BYTES || head.length > MAX_WASM_BYTES) return null;
-  const official = await officialHandlerFor(filePath, activeExts, deps);
-  if (!official) return null;
-
-  try {
-    const diff = await official.handler.diff(base, head);
-    const preview = official.handler.previewType ?? undefined;
-    return { diff, handlerId: official.handlerId, ...(preview ? { preview } : {}) };
-  } catch {
-    // Malformed input the wasm rejects — unavailable, no local fallback (#74).
-    return null;
-  }
+  const outcome = await officialWasmDiffOutcome(filePath, activeExts, base, head, deps);
+  if (outcome.kind !== "ok") return null;
+  const { diff, handlerId, preview } = outcome;
+  return { diff, handlerId, ...(preview ? { preview } : {}) };
 }
 
 // ── merge ─────────────────────────────────────────────────────────────────────
@@ -204,8 +241,9 @@ export async function officialWasmMerge(
   theirs: Buffer,
   deps: OfficialHandlerDeps = defaultDeps,
 ): Promise<OfficialMergeResult> {
-  if ([base, ours, theirs].some((b) => b.length > MAX_WASM_BYTES)) {
-    return { kind: "unavailable", reason: `a side is over the ${MAX_WASM_BYTES}-byte handler limit` };
+  const limit = handlerMaxBytes();
+  if ([base, ours, theirs].some((b) => b.length > limit)) {
+    return { kind: "unavailable", reason: `a side is over the ${formatSize(limit)} handler limit` };
   }
   const official = await officialHandlerFor(filePath, activeExts, deps);
   if (!official?.handler.semanticMerge || !official.handler.merge) {
@@ -258,7 +296,7 @@ export async function officialWasmPreview(
 ): Promise<OfficialPreviewResult> {
   const official = await officialHandlerFor(filePath, null, deps);
   if (!official?.handler.previewType || !official.handler.preview) return { kind: "none" };
-  if (blob.length > MAX_WASM_BYTES) return { kind: "too-large", limit: MAX_WASM_BYTES };
+  if (blob.length > handlerMaxBytes()) return { kind: "too-large", limit: handlerMaxBytes() };
   try {
     const { bytes, mediaType } = await official.handler.preview(blob);
     return { kind: "ok", bytes, mediaType, handlerId: official.handlerId };
@@ -308,7 +346,7 @@ export async function officialWasmConvert(
   }
   const dst = await officialHandlerFor(`file${to}`, null, deps);
   if (!dst?.handler.canExport || !dst.handler.export) return { kind: "no-target", ext: to };
-  if (blob.length > MAX_WASM_BYTES) return { kind: "too-large", limit: MAX_WASM_BYTES };
+  if (blob.length > handlerMaxBytes()) return { kind: "too-large", limit: handlerMaxBytes() };
 
   let glb: Uint8Array;
   try {
@@ -318,7 +356,7 @@ export async function officialWasmConvert(
   }
   // The intermediate GLB can be larger than the source (STL welds, OBJ indexes),
   // so the target is held to the same cap rather than trusted.
-  if (glb.length > MAX_WASM_BYTES) return { kind: "too-large", limit: MAX_WASM_BYTES };
+  if (glb.length > handlerMaxBytes()) return { kind: "too-large", limit: handlerMaxBytes() };
   try {
     const bytes = await dst.handler.export(Buffer.from(glb), to);
     return { kind: "ok", bytes, from: src.handlerId, to: dst.handlerId };
@@ -343,6 +381,3 @@ export async function officialConvertFormats(deps: OfficialHandlerDeps = default
   }
   return out.sort((a, b) => a.ext.localeCompare(b.ext));
 }
-
-/** The per-blob ceiling on wasm handler calls, for callers that pre-flight. */
-export const OFFICIAL_WASM_MAX_BYTES = MAX_WASM_BYTES;
