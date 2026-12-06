@@ -35,7 +35,7 @@ const MANIFEST = `
 ".obj" = { handler = "obj", build = "t" }
 
 [assets.handlers."obj"]
-"wasm" = "https://example.test/fhr/forge-handler-obj.wasm"
+"wasm-fhr1" = "https://example.test/fhr/forge-handler-obj.fhr1.wasm"
 `;
 
 const AUTHOR = { name: "Merl Merger", email: "merl@forgehub.io" };

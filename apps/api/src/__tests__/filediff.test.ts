@@ -42,7 +42,7 @@ const MANIFEST = `
 ".glb"  = { handler = "gltf-scene", build = "e520cc6" }
 
 [assets.handlers."gltf-scene"]
-"wasm" = "https://cdn.test/fhr/forge-handler-gltf-scene.wasm"
+"wasm-fhr1" = "https://cdn.test/fhr/forge-handler-gltf-scene.fhr1.wasm"
 
 [assets.renderers]
 "gltf-scene" = "https://cdn.test/fhr/renderer-gltf-scene.js"

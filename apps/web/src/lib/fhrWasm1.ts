@@ -10,7 +10,7 @@
 
 const REQUIRED = ["memory", "fhr_alloc", "fhr_free", "fhr_call"] as const;
 
-/** Whether a compiled module is an fhr-wasm-1 handler (rather than a Go GOOS=js build). */
+/** Whether a compiled module is an fhr-wasm-1 handler: it exports its memory, fhr_alloc, fhr_free and fhr_call. */
 export function isFhr1(module: WebAssembly.Module): boolean {
   const names = new Set(WebAssembly.Module.exports(module).map((e) => e.name));
   return REQUIRED.every((n) => names.has(n));

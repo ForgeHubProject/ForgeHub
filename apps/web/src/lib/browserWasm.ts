@@ -6,11 +6,11 @@ export type { BrowserStructuredDiff };
 
 // Tier-B compute: run the official FHR handler's wasm build IN THE BROWSER
 // (issue #66 P4, SPEC-RENDERING §4). This is the client twin of the API's
-// official-handlers.ts/wasm-runtime.ts pair: the same GOOS=js binary, fetched
-// through the API's /handlers proxy (same-origin, so the manifest's host needn't
-// serve CORS), instantiated with the same vendored Go wasm_exec runtime,
-// exposing the same `diff(base, head) → JSON string` global the server worker
-// calls.
+// official-handlers.ts/wasm-runtime.ts pair: the same fhr-wasm-1 module (FHR
+// SPEC §7), fetched through the API's /handlers proxy (same-origin, so the
+// manifest's host needn't serve CORS), hosted by fhrWasm1.ts as the server's
+// fhr-wasm1.cjs hosts it, and answering the same `diff(base, head) → JSON
+// string` the server worker calls.
 //
 // Trust model: only *official* builds are reachable — the proxy resolves
 // exclusively through the FHR manifest, so this path can never load a

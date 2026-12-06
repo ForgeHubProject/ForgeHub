@@ -1,8 +1,7 @@
 import type { FastifyInstance } from "fastify";
 import type { FastifyReply } from "fastify";
 import { handlerBuild } from "../fhr/manifest.js";
-import { fetchCandidate, wasmCandidates } from "../fhr/wasm-assets.js";
-import type { WasmAbi } from "../fhr/wasm-runtime.js";
+import { fetchModule, wasmModuleUrl } from "../fhr/wasm-assets.js";
 
 // Same-origin proxy + cache for official FHR handler *wasm builds*, the Tier-B
 // (in-browser compute) sibling of the /renderers bundle proxy. The web app
@@ -14,11 +13,10 @@ import type { WasmAbi } from "../fhr/wasm-runtime.js";
 //
 // Trust model is identical to /renderers and the server's own wasm runner:
 // ONLY handlers the official manifest declares a wasm build for are served —
-// this proxy never fetches a community source. Which build, and from where,
-// is wasm-assets.ts's choice, shared with the server's runner: the fhr-wasm-1
-// module when the handler ships one (FHR SPEC §7), else its Go build. The
-// browser tells them apart by the module's own exports; X-FHR-Wasm-ABI names
-// the one served, for anyone debugging.
+// this proxy never fetches a community source. Where the build comes from is
+// wasm-assets.ts's choice, shared with the server's runner: the handler's
+// fhr-wasm-1 module (FHR SPEC §7). The asset name in the URL stays
+// forge-handler-<id>.wasm, whichever file the release names it.
 //
 // Like /renderers, each cached build is stamped with the manifest build it was
 // fetched for and answers only for that build: FHR republishes a rolling release
@@ -39,7 +37,7 @@ const CACHE_TTL_MS = 60 * 60 * 1000;
 // handful of handlers; anything beyond that is noise, not working set.
 const CACHE_MAX_ENTRIES = 16;
 
-type CacheEntry = { build: string | null; bytes: Buffer | null; abi: WasmAbi | null; fetchedAt: number };
+type CacheEntry = { build: string | null; bytes: Buffer | null; fetchedAt: number };
 const cache = new Map<string, CacheEntry>();
 
 // Map iteration is insertion-ordered, so the first key is the oldest write.
@@ -91,24 +89,17 @@ export async function handlerWasmRoutes(app: FastifyInstance) {
 
     const hit = cache.get(handlerId);
     let bytes: Buffer | null = null;
-    let abi: WasmAbi | null = null;
     if (hit && hit.build === build && Date.now() - hit.fetchedAt < CACHE_TTL_MS) {
-      ({ bytes, abi } = hit);
+      bytes = hit.bytes;
     } else {
-      let candidates: Awaited<ReturnType<typeof wasmCandidates>> = [];
+      let url: string | null = null;
       try {
-        candidates = await wasmCandidates(handlerId);
+        url = await wasmModuleUrl(handlerId);
       } catch {
-        candidates = []; // manifest unreachable with no cache — treat as missing
+        url = null; // manifest unreachable with no cache — treat as missing
       }
-      for (const candidate of candidates) {
-        bytes = await fetchCandidate(candidate, fetch);
-        if (bytes) {
-          abi = candidate.abi;
-          break;
-        }
-      }
-      cacheStore(handlerId, { build, bytes, abi, fetchedAt: Date.now() });
+      if (url) bytes = await fetchModule(url, fetch);
+      cacheStore(handlerId, { build, bytes, fetchedAt: Date.now() });
     }
     if (bytes === null) {
       return reply.status(404).send({ error: `no wasm build for handler '${handlerId}'` });
@@ -119,7 +110,6 @@ export async function handlerWasmRoutes(app: FastifyInstance) {
     const mislabeled = requestedBuild !== undefined && build !== null && requestedBuild !== build;
     return reply
       .header("Content-Type", "application/wasm")
-      .header("X-FHR-Wasm-ABI", abi ?? "unknown")
       .header("Cache-Control", mislabeled ? "no-store" : "public, max-age=3600")
       .send(bytes);
   };

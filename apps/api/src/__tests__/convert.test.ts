@@ -35,13 +35,13 @@ const MANIFEST = `
 ".csv" = { handler = "csv", build = "d2d2d2d" }
 
 [assets.handlers."obj"]
-"wasm" = "https://cdn.test/fhr/forge-handler-obj.wasm"
+"wasm-fhr1" = "https://cdn.test/fhr/forge-handler-obj.fhr1.wasm"
 [assets.handlers."stl"]
-"wasm" = "https://cdn.test/fhr/forge-handler-stl.wasm"
+"wasm-fhr1" = "https://cdn.test/fhr/forge-handler-stl.fhr1.wasm"
 [assets.handlers."gltf-scene"]
-"wasm" = "https://cdn.test/fhr/forge-handler-gltf-scene.wasm"
+"wasm-fhr1" = "https://cdn.test/fhr/forge-handler-gltf-scene.fhr1.wasm"
 [assets.handlers."csv"]
-"wasm" = "https://cdn.test/fhr/forge-handler-csv.wasm"
+"wasm-fhr1" = "https://cdn.test/fhr/forge-handler-csv.fhr1.wasm"
 `;
 
 let imports: string[] = [];

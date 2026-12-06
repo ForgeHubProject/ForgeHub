@@ -9,7 +9,7 @@ import {
 } from "./wasm-runtime.js";
 import { formatSize, handlerMaxBytes } from "./limits.js";
 import { handlerBuild, officialFormats } from "./manifest.js";
-import { fetchCandidate, wasmCandidates, type WasmCandidate } from "./wasm-assets.js";
+import { fetchModule, wasmModuleUrl } from "./wasm-assets.js";
 
 // Official FHR format→handler resolution. The manifest (manifest.ts) is the
 // single source of truth: this module holds NO hardcoded extension or handler
@@ -64,7 +64,7 @@ export function __setOfficialHandlerForTests(handlerId: string, handler: WasmHan
 
 function loadWasmHandler(
   handlerId: string,
-  candidates: WasmCandidate[],
+  url: string,
   build: string | null,
   deps: OfficialHandlerDeps,
 ): Promise<WasmHandler | null> {
@@ -74,21 +74,11 @@ function loadWasmHandler(
   // The manifest moved on: the old build finishes what it is running, then stops.
   cached?.handler.then((h) => h?.retire?.()).catch(() => {});
 
-  // The first build that downloads and starts: the fhr-wasm-1 module, else the
-  // Go build (wasm-assets.ts). A module that will not start falls through too.
+  // The handler's fhr-wasm-1 module (wasm-assets.ts): null when it can't be
+  // downloaded, a rejection when it won't start.
   const handler = (async () => {
-    let lastError: unknown = null;
-    for (const candidate of candidates) {
-      const bytes = await fetchCandidate(candidate, deps.fetchImpl);
-      if (!bytes) continue;
-      try {
-        return await deps.instantiate(bytes, handlerId);
-      } catch (e) {
-        lastError = e;
-      }
-    }
-    if (lastError) throw lastError;
-    return null;
+    const bytes = await fetchModule(url, deps.fetchImpl);
+    return bytes ? deps.instantiate(bytes, handlerId) : null;
   })();
   const entry: InstanceEntry = { build, handler };
   instanceCache.set(handlerId, entry);
@@ -123,21 +113,21 @@ async function officialHandlerFor(
   if (activeExts && !activeExts.has(ext)) return null;
 
   let handlerId: string | null;
-  let candidates: WasmCandidate[];
+  let url: string | null;
   let build: string | null;
   try {
     handlerId = await officialHandlerId(ext);
     if (!handlerId) return null;
-    candidates = await wasmCandidates(handlerId);
+    url = await wasmModuleUrl(handlerId);
     build = await handlerBuild(handlerId);
   } catch {
     // Manifest unreachable with no cached copy — treat as unavailable.
     return null;
   }
-  if (!candidates.length) return null;
+  if (!url) return null;
 
   try {
-    const handler = await loadWasmHandler(handlerId, candidates, build, deps);
+    const handler = await loadWasmHandler(handlerId, url, build, deps);
     return handler ? { handlerId, handler } : null;
   } catch {
     return null;

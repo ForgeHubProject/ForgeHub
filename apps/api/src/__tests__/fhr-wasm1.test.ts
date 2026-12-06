@@ -3,8 +3,8 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { instantiateWasmHandler } from "../fhr/wasm-runtime.js";
 import { officialWasmDiff, __resetOfficialHandlers, type OfficialHandlerDeps } from "../fhr/official-handlers.js";
-import { __setManifestForTests, __resetManifest, parseManifest } from "../fhr/manifest.js";
-import { wasmCandidates } from "../fhr/wasm-assets.js";
+import { __setManifestForTests, __resetManifest } from "../fhr/manifest.js";
+import { wasmModuleUrl } from "../fhr/wasm-assets.js";
 
 // fhr-wasm-1 (FHR SPEC §7) through the REAL worker (wasm-worker.cjs and its
 // host, fhr-wasm1.cjs): the module is test-data/fhr-wasm-1/fixture.wasm, a
@@ -17,7 +17,6 @@ describe("an fhr-wasm-1 module in the worker", () => {
   it("diffs, reading its capabilities and contract from the module", async () => {
     const lines: string[] = [];
     const h = await instantiateWasmHandler(fixture, "fixture", { onLog: (l) => lines.push(l) });
-    expect(h.abi).toBe("fhr-wasm-1");
     expect(h.semanticMerge).toBe(true);
     expect(h.previewType).toBe("model/gltf-binary");
     const d = await h.diff(Buffer.from("abc"), Buffer.from("abcdef"));
@@ -56,6 +55,15 @@ describe("an fhr-wasm-1 module in the worker", () => {
     h.retire?.();
   });
 
+  it("refuses a module that isn't fhr-wasm-1, such as a retired Go GOOS=js build", async () => {
+    // A minimal module exporting only its memory, as "mem" the way Go's runtime
+    // does: no fhr_alloc / fhr_free / fhr_call.
+    const memoryOnly = Buffer.from([0, 97, 115, 109, 1, 0, 0, 0, 5, 3, 1, 0, 1, 7, 7, 1, 3, 109, 101, 109, 2, 0]);
+    await expect(instantiateWasmHandler(memoryOnly, "go-only", { onLog: () => {} })).rejects.toThrow(
+      /wasm go-only init: not an fhr-wasm-1 module/,
+    );
+  });
+
   it("answers a crashed call with an error, then starts a fresh instance", async () => {
     const h = await instantiateWasmHandler(fixture, "fixture", { onLog: () => {} });
     // The fixture traps (an unreachable instruction) on a head of "trap".
@@ -84,28 +92,16 @@ describe("choosing the build", () => {
     vi.unstubAllEnvs();
   });
 
-  it("parses both assets from the manifest", () => {
-    const m = parseManifest(MANIFEST(`"wasm" = "${GO_URL}"\n"wasm-fhr1" = "${FHR1_URL}"`));
-    expect(m.wasmUrls.get("fixture")).toBe(GO_URL);
-    expect(m.wasmFhr1Urls.get("fixture")).toBe(FHR1_URL);
-  });
-
-  it("prefers fhr-wasm-1, keeps the Go build as the fallback, and FHR_WASM_ABI=go-js opts out", async () => {
+  it("reads the fhr-wasm-1 module from the manifest, and ignores a Go-only build", async () => {
     __setManifestForTests(MANIFEST(`"wasm" = "${GO_URL}"\n"wasm-fhr1" = "${FHR1_URL}"`));
-    expect(await wasmCandidates("fixture")).toEqual([
-      { abi: "fhr-wasm-1", url: FHR1_URL },
-      { abi: "go-js", url: GO_URL },
-    ]);
-    vi.stubEnv("FHR_WASM_ABI", "go-js");
-    expect(await wasmCandidates("fixture")).toEqual([{ abi: "go-js", url: GO_URL }]);
+    expect(await wasmModuleUrl("fixture")).toBe(FHR1_URL);
+    __setManifestForTests(MANIFEST(`"wasm" = "${GO_URL}"`));
+    expect(await wasmModuleUrl("fixture")).toBeNull();
   });
 
   it("follows the release layout under the self-hosting override", async () => {
     vi.stubEnv("FHR_WASM_BASE", "https://mirror.test/fhr");
-    expect((await wasmCandidates("png")).map((c) => c.url)).toEqual([
-      "https://mirror.test/fhr/forge-handler-png.fhr1.wasm",
-      "https://mirror.test/fhr/forge-handler-png.wasm",
-    ]);
+    expect(await wasmModuleUrl("png")).toBe("https://mirror.test/fhr/forge-handler-png.fhr1.wasm");
   });
 
   // Each fetched "build" is its own URL's bytes, so a diff can say which one ran.
@@ -116,34 +112,28 @@ describe("choosing the build", () => {
   const fx = new Set([".fx"]);
   const diffOf = (tag: string) => ({ version: "1.0", format: "fixture", changes: [{ path: tag, kind: "modified" as const }] });
 
-  it("runs the fhr-wasm-1 module when the manifest lists one", async () => {
+  it("runs the fhr-wasm-1 module the manifest lists", async () => {
     __setManifestForTests(MANIFEST(`"wasm" = "${GO_URL}"\n"wasm-fhr1" = "${FHR1_URL}"`));
     const instantiate = vi.fn(async (bytes: Buffer) => ({ diff: async () => diffOf(bytes.toString()) }));
     const res = await officialWasmDiff("a.fx", fx, Buffer.from("a"), Buffer.from("b"), deps({}, instantiate));
     expect(res?.diff.changes[0]?.path).toBe(FHR1_URL);
+    expect(instantiate).toHaveBeenCalledTimes(1);
   });
 
-  it("falls back to the Go build while the module isn't published yet", async () => {
+  it("has no handler while the module isn't published, and never falls back to a Go build", async () => {
     __setManifestForTests(MANIFEST(`"wasm" = "${GO_URL}"\n"wasm-fhr1" = "${FHR1_URL}"`));
     const instantiate = vi.fn(async (bytes: Buffer) => ({ diff: async () => diffOf(bytes.toString()) }));
     const res = await officialWasmDiff("a.fx", fx, Buffer.from("a"), Buffer.from("b"), deps({ [FHR1_URL]: 404 }, instantiate));
-    expect(res?.diff.changes[0]?.path).toBe(GO_URL);
+    expect(res).toBeNull();
+    expect(instantiate).not.toHaveBeenCalled();
   });
 
-  it("falls back to the Go build when the module won't start", async () => {
+  it("has no handler when the module won't start", async () => {
     __setManifestForTests(MANIFEST(`"wasm" = "${GO_URL}"\n"wasm-fhr1" = "${FHR1_URL}"`));
-    const instantiate = vi.fn(async (bytes: Buffer) => {
-      if (bytes.toString() === FHR1_URL) throw new Error("init: bad module");
-      return { diff: async () => diffOf(bytes.toString()) };
+    const instantiate = vi.fn(async () => {
+      throw new Error("init: bad module");
     });
     const res = await officialWasmDiff("a.fx", fx, Buffer.from("a"), Buffer.from("b"), deps({}, instantiate));
-    expect(res?.diff.changes[0]?.path).toBe(GO_URL);
-  });
-
-  it("runs a handler that ships only the fhr-wasm-1 module", async () => {
-    __setManifestForTests(MANIFEST(`"wasm-fhr1" = "${FHR1_URL}"`));
-    const instantiate = vi.fn(async (bytes: Buffer) => ({ diff: async () => diffOf(bytes.toString()) }));
-    const res = await officialWasmDiff("a.fx", fx, Buffer.from("a"), Buffer.from("b"), deps({}, instantiate));
-    expect(res?.diff.changes[0]?.path).toBe(FHR1_URL);
+    expect(res).toBeNull();
   });
 });

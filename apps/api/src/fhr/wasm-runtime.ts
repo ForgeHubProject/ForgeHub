@@ -51,18 +51,11 @@ export type WasmHandler = {
    * flight settle. A later call still works (it respawns, then stops again).
    */
   retire?(): void;
-  /**
-   * Which wasm contract the build speaks: "fhr-wasm-1" (FHR SPEC §7, any
-   * language) or "go-js" (the older Go-only build). Known once ready.
-   */
-  readonly abi?: WasmAbi;
 };
-
-export type WasmAbi = "fhr-wasm-1" | "go-js";
 
 /**
  * Parse a wasm handler's merge output: JSON with the conflicts, and the merged
- * blob either as `bytes` (fhr-wasm-1, raw) or base64 in the JSON (a Go build).
+ * blob beside it as raw `bytes`.
  */
 function parseMergeOutput(raw: string, handlerId: string, bytes?: Uint8Array): WasmMergeResult {
   let parsed: unknown;
@@ -71,11 +64,10 @@ function parseMergeOutput(raw: string, handlerId: string, bytes?: Uint8Array): W
   } catch {
     throw new Error(`wasm ${handlerId}: unparseable merge output`);
   }
-  const obj = parsed as { error?: string; blob?: string; conflicts?: WasmConflict[] };
+  const obj = parsed as { error?: string; conflicts?: WasmConflict[] };
   if (obj.error) throw new Error(`wasm ${handlerId}: ${obj.error}`);
-  if (bytes) return { blob: Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength), conflicts: obj.conflicts ?? [] };
-  if (typeof obj.blob !== "string") throw new Error(`wasm ${handlerId}: merge returned no blob`);
-  return { blob: Buffer.from(obj.blob, "base64"), conflicts: obj.conflicts ?? [] };
+  if (!bytes) throw new Error(`wasm ${handlerId}: merge returned no blob`);
+  return { blob: Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength), conflicts: obj.conflicts ?? [] };
 }
 
 const DEFAULT_WORKER = fileURLToPath(new URL("./wasm-worker.cjs", import.meta.url));
@@ -187,7 +179,6 @@ class WasmWorkerHandler implements WasmHandler {
   canImport = false;
   canExport = false;
   formats: readonly string[] = [];
-  abi: WasmAbi | undefined = undefined;
 
   constructor(
     private readonly bytes: Buffer,
@@ -217,7 +208,6 @@ class WasmWorkerHandler implements WasmHandler {
         canImport?: boolean;
         canExport?: boolean;
         formats?: string[];
-        abi?: WasmAbi;
         line?: string;
         crashed?: boolean;
         memoryBytes?: number;
@@ -231,7 +221,6 @@ class WasmWorkerHandler implements WasmHandler {
           this.canImport = msg.canImport === true;
           this.canExport = msg.canExport === true;
           this.formats = msg.formats ?? [];
-          this.abi = msg.abi;
           resolveReady();
         } else if (msg.type === "init-error") {
           rejectReady(new Error(`wasm ${this.handlerId} init: ${msg.error}`));
@@ -402,14 +391,14 @@ export type InstantiateOptions = {
 
 /**
  * Instantiate an official FHR handler's WebAssembly build in a Worker and
- * return a typed diff() wrapper. Rejects if the wasm fails to initialize, so
- * the caller can try the handler's other build, or report it unavailable.
+ * return a typed diff() wrapper. Rejects if the wasm fails to initialize (or
+ * isn't an fhr-wasm-1 module), so the caller can report it unavailable.
  *
  * Security: only *official* handlers reach here (see official-handlers.ts);
  * community handlers are never fetched or executed server-side. The wasm runs
  * inside an isolated worker, under a per-call timeout, with no file system,
- * network or environment: an fhr-wasm-1 module gets only the sandboxed WASI of
- * fhr-wasm1.cjs, a Go GOOS=js build only wasm_exec's minimal fs stub.
+ * network or environment: the fhr-wasm-1 module gets only the sandboxed WASI of
+ * fhr-wasm1.cjs.
  */
 export async function instantiateWasmHandler(
   bytes: Buffer,

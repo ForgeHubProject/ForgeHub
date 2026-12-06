@@ -21,7 +21,7 @@ const MANIFEST = `
 ".gltf" = { handler = "gltf-scene", build = "e520cc6" }
 
 [assets.handlers."gltf-scene"]
-"wasm" = "https://cdn.test/fhr/forge-handler-gltf-scene.wasm"
+"wasm-fhr1" = "https://cdn.test/fhr/forge-handler-gltf-scene.fhr1.wasm"
 
 [assets.renderers]
 "gltf-scene" = "https://cdn.test/fhr/renderer-gltf-scene.js"
@@ -60,20 +60,20 @@ beforeEach(() => {
 });
 
 describe("GET /handlers/:asset", () => {
-  it("resolves a bare handler id to the manifest wasm URL and serves application/wasm", async () => {
+  it("resolves a bare handler id to the manifest's fhr-wasm-1 module and serves application/wasm", async () => {
     const fetchMock = stubUpstream();
     const res = await app.inject({ method: "GET", url: "/handlers/gltf-scene" });
     expect(res.statusCode).toBe(200);
     expect(res.headers["content-type"]).toBe("application/wasm");
     expect(res.rawPayload).toEqual(Buffer.from(WASM_BYTES));
-    expect(String((fetchMock.mock.calls[0] as unknown[])[0])).toBe("https://cdn.test/fhr/forge-handler-gltf-scene.wasm");
+    expect(String((fetchMock.mock.calls[0] as unknown[])[0])).toBe("https://cdn.test/fhr/forge-handler-gltf-scene.fhr1.wasm");
   });
 
-  it("accepts the full release filename", async () => {
+  it("accepts the full release filename (forge-handler-<id>.wasm), still serving the module", async () => {
     const fetchMock = stubUpstream();
     const res = await app.inject({ method: "GET", url: "/handlers/forge-handler-gltf-scene.wasm" });
     expect(res.statusCode).toBe(200);
-    expect(String((fetchMock.mock.calls[0] as unknown[])[0])).toBe("https://cdn.test/fhr/forge-handler-gltf-scene.wasm");
+    expect(String((fetchMock.mock.calls[0] as unknown[])[0])).toBe("https://cdn.test/fhr/forge-handler-gltf-scene.fhr1.wasm");
   });
 
   it("404s for a handler the manifest declares no wasm build for (never fetches upstream)", async () => {
@@ -138,7 +138,7 @@ describe("GET /handlers/:build/:asset — follows the manifest build", () => {
     __setManifestForTests(withBuild("a1b2c3d"));
     await app.inject({ method: "GET", url: "/handlers/a1b2c3d/gltf-scene" });
     expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(String((fetchMock.mock.calls[1] as unknown[])[0])).toBe("https://cdn.test/fhr/forge-handler-gltf-scene.wasm");
+    expect(String((fetchMock.mock.calls[1] as unknown[])[0])).toBe("https://cdn.test/fhr/forge-handler-gltf-scene.fhr1.wasm");
   });
 
   it("a new build also invalidates the unversioned URL's cache", async () => {
@@ -180,36 +180,20 @@ describe("GET /handlers/:build/:asset — follows the manifest build", () => {
   });
 });
 
-describe("GET /handlers/:asset — fhr-wasm-1 first (FHR SPEC §7)", () => {
-  const BOTH = MANIFEST.replace(
-    `"wasm" = "https://cdn.test/fhr/forge-handler-gltf-scene.wasm"`,
-    `"wasm" = "https://cdn.test/fhr/forge-handler-gltf-scene.wasm"
-"wasm-fhr1" = "https://cdn.test/fhr/forge-handler-gltf-scene.fhr1.wasm"`,
-  );
-  // Each upstream answers with its own URL as the body, so the test sees which was served.
-  function stubByUrl(missing: string[] = []) {
-    const fn = vi.fn(async (url: string) =>
-      missing.includes(url) ? new Response("Not Found", { status: 404 }) : new Response(url, { status: 200 }),
-    );
-    globalThis.fetch = fn as unknown as typeof fetch;
-    return fn;
-  }
-
-  it("serves the fhr-wasm-1 module when the manifest lists one, and says which", async () => {
-    __setManifestForTests(BOTH);
-    stubByUrl();
+describe("GET /handlers/:asset — fhr-wasm-1 only (FHR SPEC §7, FHR#126)", () => {
+  it("never serves a Go-only build, even when the manifest still lists one", async () => {
+    __setManifestForTests(MANIFEST.replace(`"wasm-fhr1" = "https://cdn.test/fhr/forge-handler-gltf-scene.fhr1.wasm"`, `"wasm" = "https://cdn.test/fhr/forge-handler-gltf-scene.wasm"`));
+    const fetchMock = stubUpstream();
     const res = await app.inject({ method: "GET", url: "/handlers/gltf-scene" });
-    expect(res.statusCode).toBe(200);
-    expect(res.payload).toBe("https://cdn.test/fhr/forge-handler-gltf-scene.fhr1.wasm");
-    expect(res.headers["x-fhr-wasm-abi"]).toBe("fhr-wasm-1");
+    expect(res.statusCode).toBe(404);
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it("serves the Go build while the module isn't published yet", async () => {
-    __setManifestForTests(BOTH);
-    stubByUrl(["https://cdn.test/fhr/forge-handler-gltf-scene.fhr1.wasm"]);
+  it("serves the module beside a listed Go build", async () => {
+    __setManifestForTests(MANIFEST.replace(`"wasm-fhr1" = "https://cdn.test/fhr/forge-handler-gltf-scene.fhr1.wasm"`, `"wasm" = "https://cdn.test/fhr/forge-handler-gltf-scene.wasm"\n"wasm-fhr1" = "https://cdn.test/fhr/forge-handler-gltf-scene.fhr1.wasm"`));
+    const fetchMock = stubUpstream();
     const res = await app.inject({ method: "GET", url: "/handlers/gltf-scene" });
     expect(res.statusCode).toBe(200);
-    expect(res.payload).toBe("https://cdn.test/fhr/forge-handler-gltf-scene.wasm");
-    expect(res.headers["x-fhr-wasm-abi"]).toBe("go-js");
+    expect(String((fetchMock.mock.calls[0] as unknown[])[0])).toBe("https://cdn.test/fhr/forge-handler-gltf-scene.fhr1.wasm");
   });
 });
