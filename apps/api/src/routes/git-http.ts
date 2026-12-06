@@ -6,7 +6,7 @@ import { prisma } from "../prisma.js";
 import { hashToken } from "../tokens.js";
 import { sessionActive } from "../session-service.js";
 import { FULL_SCOPES, hasScope, parseScopes, type PatScope } from "../scopes.js";
-import { preparePushProtection, runPostReceiveEffects, snapshotHeadShas } from "../git-push-shared.js";
+import { preparePushProtection, pusherEnv, runPostReceiveEffects, snapshotHeadShas } from "../git-push-shared.js";
 import { canRead, canWrite, redirectedRepoId, repoAccessInclude, repoByOwningHandleWhere } from "../repo-access.js";
 
 /**
@@ -105,6 +105,7 @@ function pipeGitService(
   service: GitService,
   repoPath: string,
   advertiseRefs: boolean,
+  env?: NodeJS.ProcessEnv,
 ): Promise<void> {
   return new Promise((resolve, reject) => {
     const args = [
@@ -113,7 +114,7 @@ function pipeGitService(
       ...(advertiseRefs ? ["--advertise-refs"] : []),
       repoPath,
     ];
-    const child = spawn("git", args, { stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn("git", args, { stdio: ["pipe", "pipe", "pipe"], ...(env ? { env } : {}) });
 
     let stderr = "";
     child.stderr.on("data", (chunk) => {
@@ -274,7 +275,8 @@ export async function gitHttpRoutes(app: FastifyInstance) {
     // downstream regardless of transport.
     const shasBefore = await snapshotHeadShas(repoPath);
 
-    await pipeGitService(reply, request, "git-receive-pack", repoPath, false);
+    // The pre-receive hook lets the pusher change the paths they hold Git LFS locks on.
+    await pipeGitService(reply, request, "git-receive-pack", repoPath, false, pusherEnv(actorId));
 
     await runPostReceiveEffects(app, { id: repo.id, storageKey: repo.storageKey }, actorId, repoPath, shasBefore);
 

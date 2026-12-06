@@ -109,6 +109,9 @@ model User {
 
   // Linked GitHub account (#320).
   githubIdentity   GithubIdentity?
+
+  // Git LFS locks this person holds (#305).
+  lfsLocks         LfsLock[]
 }
 
 model PersonalAccessToken {
@@ -245,6 +248,8 @@ model Repo {
 
   // Git LFS objects this repository may download (#305): see RepoLfsObject.
   lfsObjects RepoLfsObject[]
+  // Paths someone has locked with Git LFS (#305): see LfsLock.
+  lfsLocks   LfsLock[]
 
   // Personal-repo name uniqueness is guaranteed by the globally-unique `storageKey`
   // (`<namespaceHandle>/<name>.git`, built from the OWNING handle). We drop the old
@@ -1669,4 +1674,21 @@ model RepoLfsObject {
 
   @@id([repoId, oid])
   @@index([oid])
+}
+
+// A Git LFS lock (#305): one person holds a path in a repository, and until they
+// let go nobody else pushes or commits a change to it. A lock covers every branch.
+model LfsLock {
+  id       String   @id @default(cuid())
+  repoId   String
+  // The locked file, from the repository's root, with forward slashes.
+  path     String
+  ownerId  String
+  lockedAt DateTime @default(now())
+
+  repo  Repo @relation(fields: [repoId], references: [id], onDelete: Cascade)
+  owner User @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+
+  @@unique([repoId, path])
+  @@index([ownerId])
 }

@@ -364,14 +364,19 @@ Repositories can keep large files (models, PSDs, audio) in [Git LFS](https://git
 | `PUT /git/:handle/:repo/info/lfs/objects/:oid` | Upload one object through its link |
 | `GET /git/:handle/:repo/info/lfs/objects/:oid` | Download one object through its link (resumable with `Range`) |
 | `POST /git/:handle/:repo/info/lfs/verify` | Confirm an upload arrived |
+| `POST /git/:handle/:repo/info/lfs/locks` | Lock a file |
+| `GET /git/:handle/:repo/info/lfs/locks` | List locks (by `path` or `id`, a page at a time) |
+| `POST /git/:handle/:repo/info/lfs/locks/verify` | Before a push: the pusher's locks and everyone else's |
+| `POST /git/:handle/:repo/info/lfs/locks/:id/unlock` | Unlock (`force` for someone else's lock, admins only) |
 
 - **Access** is a clone's for downloads and a push's for uploads: public repositories download without signing in, and an upload needs write access (and `repo:write` on a token).
 - **Links.** Each object in a batch answer travels on its own signed link: one repository, one object, one direction, for an hour. A slow upload of a large file can outlive the session that started it.
 - **Storage.** Objects are stored once per server, by content, at `<GIT_STORAGE_ROOT>-lfs/<oid[0:2]>/<oid[2:4]>/<oid>`, after their SHA-256 and size are checked. A repository can download only the objects it links: an upload is asked for again even when the server already holds the bytes for another repository, so knowing a file's hash is never enough to read it.
+- **Locks.** `git lfs lock <path>`, or Lock file on the file's page, holds a file for one person on every branch until they unlock it, so two people never edit the same binary at once. Until then the server refuses anyone else's change to it: a push whose new commits change it (the pre-receive hook, beside branch protection, because the client only warns unless `lfs.locksverify` is set), a web edit, or an applied suggestion. Merging a pull request isn't checked, as its commits were checked when they were pushed. Anyone who can push can lock; the holder unlocks, and a repository admin can unlock anyone's (`git lfs unlock --force`, or Settings → Git LFS, which lists the locks). The website uses `GET`/`POST /repos/:handle/:name/lfs/locks` and `DELETE /repos/:handle/:name/lfs/locks/:id`.
 - **Settings.** `FORGEHUB_LFS` (`on` by default, or `off`) and `FORGEHUB_LFS_MAX_OBJECT_BYTES` (2 GiB by default, as on GitHub's free plan); see `.env.example`.
 - **Behind a proxy**, the `/git/` location needs what the bundled nginx files give it: no request size limit (`client_max_body_size 0`), no request or response buffering, and the client's `Host` passed through (object links are built from `PUBLIC_URL`, or from the address the request came in on).
 
-Not yet: git-lfs over SSH remotes (`git-lfs-authenticate`), reading LFS files on the web (file views and format diffs still see the pointer), forks sharing their parent's objects, storage caps, and file locking. Each is a later step of #305.
+Not yet: git-lfs over SSH remotes (`git-lfs-authenticate`), reading LFS files on the web (file views and format diffs still see the pointer), forks sharing their parent's objects, and storage caps. Each is a later step of #305.
 
 ### Git over SSH (issue #116)
 

@@ -1,10 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { fetchRawBlob, getBlame, getBlob, getBlobMeta, resolveRef, type BlobMeta } from "../api";
+import {
+  fetchRawBlob, getBlame, getBlob, getBlobMeta, listLfsLocks, lockLfsFile, resolveRef, unlockLfsFile, type BlobMeta, type LfsLocks,
+} from "../api";
 import { formatBytes, lineStats } from "../lib/fileFacts";
 import { historyUrl } from "../pages/repo/LatestCommitBar";
 import { convertTargets, downloadConverted, loadConvertFormats } from "../lib/convert";
-import { Breadcrumbs, DropdownItem, DropdownLabel, DropdownMenu, DropdownSeparator, Skeleton, Tooltip, cx, useToast } from "../ui";
+import {
+  Breadcrumbs, ConfirmDialog, DropdownItem, DropdownLabel, DropdownMenu, DropdownSeparator, RelativeTime, Skeleton, Tooltip, cx, useToast,
+} from "../ui";
 import type { Crumb } from "../ui";
 import type { BlameHunk } from "../types";
 import { useSemanticFormatsReady } from "../lib/fhrFormats";
@@ -31,6 +35,15 @@ type Props = {
   /** The viewer may change files and `ref` is a branch: edit, delete, upload a new version (#254). */
   canEdit?: boolean;
 };
+
+/** Octicon lock-16. */
+function LockGlyph() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true" className="shrink-0">
+      <path d="M4 4a4 4 0 0 1 8 0v2h.25c.966 0 1.75.784 1.75 1.75v5.5A1.75 1.75 0 0 1 12.25 15h-8.5A1.75 1.75 0 0 1 2 13.25v-5.5C2 6.784 2.784 6 3.75 6H4Zm8.25 3.5h-8.5a.25.25 0 0 0-.25.25v5.5c0 .138.112.25.25.25h8.5a.25.25 0 0 0 .25-.25v-5.5a.25.25 0 0 0-.25-.25ZM10.5 6V4a2.5 2.5 0 1 0-5 0v2Z" />
+    </svg>
+  );
+}
 
 /** Text files up to this size open in the web editor (#254); larger ones are pushed. */
 const EDITABLE_BYTES = 2 * 1024 * 1024;
@@ -122,8 +135,27 @@ function HeaderAction({ onClick, icon, children, href, active }: {
   );
 }
 
-export function BlobViewer({ token, handle, repoName, ref, path, repoBase, beforeFile, canEdit }: Props) {
+export function BlobViewer({ token, handle, repoName, ref, path, repoBase, beforeFile, canEdit: canEditFiles }: Props) {
   const { toast } = useToast();
+
+  // Git LFS locks (#305): who holds this file, if anyone. A lock covers every
+  // branch. null: nothing to show (Git LFS is off, or the locks didn't load).
+  const lockKey = `${handle}/${repoName}\0${path}`;
+  const [locksFor, setLocksFor] = useState<{ key: string; data: LfsLocks | null } | null>(null);
+  const locks = locksFor?.key === lockKey ? locksFor.data : null;
+  const lock = locks?.locks[0] ?? null;
+  const [lockBusy, setLockBusy] = useState(false);
+  const [confirmUnlock, setConfirmUnlock] = useState(false);
+  const loadLock = useCallback(() => {
+    let live = true;
+    listLfsLocks(token || null, handle, repoName, { path })
+      .then((d) => { if (live) setLocksFor({ key: lockKey, data: d }); })
+      .catch(() => { if (live) setLocksFor({ key: lockKey, data: null }); });
+    return () => { live = false; };
+  }, [token, handle, repoName, path, lockKey]);
+  useEffect(loadLock, [loadLock]);
+  // Someone else's lock: the server refuses web changes to the file, so none are offered.
+  const canEdit = canEditFiles && !(lock && !lock.mine);
   const [content, setContent] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -268,6 +300,38 @@ export function BlobViewer({ token, handle, repoName, ref, path, repoBase, befor
     }
   }
 
+  async function lockFile() {
+    setLockBusy(true);
+    try {
+      const { lock: made } = await lockLfsFile(token, handle, repoName, path);
+      setLocksFor({ key: lockKey, data: { canLock: true, canUnlockAny: false, nextCursor: null, ...locks, locks: [made] } });
+      toast(`Locked ${filename}: nobody else can change it until you unlock it`, { tone: "success" });
+    } catch (e) {
+      toast(e instanceof Error ? e.message : "Couldn't lock the file", { tone: "danger" });
+      loadLock();
+    } finally {
+      setLockBusy(false);
+    }
+  }
+
+  async function unlockFile() {
+    if (!lock) return;
+    setLockBusy(true);
+    try {
+      await unlockLfsFile(token, handle, repoName, lock.id);
+      if (locks) setLocksFor({ key: lockKey, data: { ...locks, locks: [] } });
+      toast(`Unlocked ${filename}`, { tone: "success" });
+    } catch (e) {
+      toast(e instanceof Error ? e.message : "Couldn't unlock the file", { tone: "danger" });
+      loadLock();
+    } finally {
+      setLockBusy(false);
+      setConfirmUnlock(false);
+    }
+  }
+  // Your own lock goes at once; someone else's is asked about first.
+  const askUnlock = () => (lock?.mine ? void unlockFile() : setConfirmUnlock(true));
+
   async function copyPermalink() {
     try {
       const sha = SHA_RE.test(ref) ? ref : (await resolveRef(token, handle, repoName, ref)).sha;
@@ -390,6 +454,46 @@ export function BlobViewer({ token, handle, repoName, ref, path, repoBase, befor
     <div>
       {breadcrumb}
       {beforeFile}
+      {lock && (
+        <div
+          className="mb-3 flex flex-wrap items-center gap-x-2 gap-y-1 rounded-md border border-fh-warning-emphasis/40 bg-fh-warning-muted px-4 py-2 text-fh-sm text-fh-fg"
+          data-testid="lfs-lock"
+        >
+          <span className="text-fh-warning-fg"><LockGlyph /></span>
+          <span>
+            {lock.mine ? "You locked this file" : <>Locked by <a href={`/${lock.owner.handle}`} className="font-semibold hover:underline">@{lock.owner.handle}</a></>}{" "}
+            <RelativeTime date={lock.lockedAt} />.{" "}
+            <span className="text-fh-fg-muted">
+              {lock.mine ? "Nobody else can change it until you unlock it." : "Only they can change it until it's unlocked."}
+            </span>
+          </span>
+          {lock.canUnlock && (
+            <button
+              type="button"
+              onClick={askUnlock}
+              disabled={lockBusy}
+              className="ml-auto inline-flex h-6 items-center rounded-md border border-fh-border bg-fh-surface px-2 text-fh-sm text-fh-fg hover:bg-fh-surface-muted cursor-pointer disabled:opacity-60"
+            >
+              Unlock
+            </button>
+          )}
+        </div>
+      )}
+      {confirmUnlock && lock && !lock.mine && (
+        <ConfirmDialog
+          title={`Unlock ${filename}?`}
+          message={
+            <>
+              @{lock.owner.handle} locked this file <RelativeTime date={lock.lockedAt} />. Unlocking it lets anyone who can write to
+              this repository change it again, and @{lock.owner.handle} could lose work they haven&apos;t pushed yet.
+            </>
+          }
+          confirmLabel="Unlock"
+          loading={lockBusy}
+          onConfirm={() => void unlockFile()}
+          onCancel={() => setConfirmUnlock(false)}
+        />
+      )}
       {/* The latest change's tier menu opens downward past a short body; clipping would cut it off. */}
       <div className={cx("border border-fh-border rounded-md bg-fh-surface", body !== "latest-change" && "overflow-hidden")}>
         {/* File header (#225): Code | Blame and the file's facts on the left;
@@ -510,6 +614,16 @@ export function BlobViewer({ token, handle, repoName, ref, path, repoBase, befor
               <DropdownItem onSelect={() => navigate(historyUrl(repoBase, ref, path))}>View history</DropdownItem>
               {!semantic && !binaryBody && (
                 <DropdownItem onSelect={toggleBlame}>{blameOn ? "View code" : "View blame"}</DropdownItem>
+              )}
+              {((locks?.canLock && !lock) || lock?.canUnlock) && (
+                <>
+                  <DropdownSeparator />
+                  {lock ? (
+                    <DropdownItem onSelect={askUnlock} disabled={lockBusy}>Unlock file</DropdownItem>
+                  ) : (
+                    <DropdownItem onSelect={() => void lockFile()} disabled={lockBusy}>Lock file</DropdownItem>
+                  )}
+                </>
               )}
               {canEdit && (
                 <>

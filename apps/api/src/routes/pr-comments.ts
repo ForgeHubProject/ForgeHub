@@ -6,6 +6,7 @@ import { syncBodyReferences } from "../references-service.js";
 import { parseQuickActions, applyQuickActions } from "../quick-actions.js";
 import { recordEvent, emitHeadPushedForPush } from "../timeline-service.js";
 import { commitFileToBranch, readFileAtBranchExact, resolveBranchSha } from "../git-utils.js";
+import { lockedMessage, locksHeldByOthers } from "../lfs/locks.js";
 import { isReviewStale } from "../review-summary.js";
 import { maybeAutoMergePr } from "../auto-merge.js";
 import { applySuggestionToContent } from "../suggestions.js";
@@ -1016,6 +1017,10 @@ export async function prCommentRoutes(app: FastifyInstance) {
           protection: true,
         });
       }
+
+      // Git LFS locks (#305), which the hook would also have checked.
+      const locked = await locksHeldByOthers(ctx.repo.id, userId, [comment.filePath]);
+      if (locked.length > 0) return reply.status(423).send({ error: lockedMessage(locked) });
 
       const headSha = await resolveBranchSha(storageKey, ctx.pr.fromBranch);
       if (!headSha) return reply.status(409).send({ error: `Branch '${ctx.pr.fromBranch}' not found` });

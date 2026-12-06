@@ -5,7 +5,7 @@ import type { FastifyBaseLogger, FastifyInstance } from "fastify";
 import ssh2 from "ssh2";
 import type { AuthContext, PublicKeyAuthContext, ServerChannel, Session } from "ssh2";
 import { bareRepoPathFromKey, sshHostKeyPath } from "../git-storage.js";
-import { preparePushProtection, runPostReceiveEffects, snapshotHeadShas } from "../git-push-shared.js";
+import { preparePushProtection, pusherEnv, runPostReceiveEffects, snapshotHeadShas } from "../git-push-shared.js";
 import { prisma } from "../prisma.js";
 import { resolveRepo, canRead, canWrite, redirectedRepoId, repoAccessInclude, type RepoAccessInput } from "../repo-access.js";
 import { fingerprintFromRaw } from "./keys.js";
@@ -267,7 +267,9 @@ async function handleExec(
   // do NOT set FORGEHUB_INTERNAL_PUSH, so receive-pack hits the pre-receive
   // branch-protection hook exactly like an HTTP push.
   const subcommand = parsed.service.replace("git-", ""); // "upload-pack" | "receive-pack"
-  const child = spawn("git", [subcommand, repoPath], { stdio: ["pipe", "pipe", "pipe"] });
+  // A deploy key holds no Git LFS locks, so its push is checked against all of them.
+  const env = pusherEnv(actor.kind === "user" ? actor.userId : undefined);
+  const child = spawn("git", [subcommand, repoPath], { stdio: ["pipe", "pipe", "pipe"], env });
 
   // Pipe channel <-> git stdio. end:false on the outbound pipes so we can send the
   // exit-status BEFORE closing the channel (git clients read the exit code).

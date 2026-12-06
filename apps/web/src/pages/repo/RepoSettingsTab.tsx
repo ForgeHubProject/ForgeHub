@@ -8,6 +8,7 @@ import {
 } from "../../api";
 import { expiresIn } from "../../lib/expiresIn";
 import { UserSearchInput } from "../../components/UserSearchInput";
+import { ApiError, listLfsLocks, unlockLfsFile, type LfsLock } from "../../api";
 import type {
   BranchInfo, BranchProtectionRules, DeployKey, Label, ProtectedTag, Repo, SearchUserResult, User, Webhook, WebhookDelivery, WebhookEvent,
 } from "../../types";
@@ -43,6 +44,8 @@ const WEBHOOK = "M8.5 4.5a1.5 1.5 0 00-1.415 2A.75.75 0 015.67 7.003 3 3 0 118.5
 const BRANCH = "M9.5 3.25a2.25 2.25 0 1 1 3 2.122V6A2.5 2.5 0 0 1 10 8.5H6a1 1 0 0 0-1 1v1.128a2.251 2.251 0 1 1-1.5 0V5.372a2.25 2.25 0 1 1 1.5 0v1.836A2.493 2.493 0 0 1 6 7h4a1 1 0 0 0 1-1v-.628A2.25 2.25 0 0 1 9.5 3.25Zm-6 0a.75.75 0 1 0 1.5 0 .75.75 0 0 0-1.5 0Zm8.25-.75a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5ZM4.25 12a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Z";
 const TAG = "M1 7.775V2.75C1 1.784 1.784 1 2.75 1h5.025c.464 0 .91.184 1.238.513l6.25 6.25a1.75 1.75 0 0 1 0 2.474l-5.026 5.026a1.75 1.75 0 0 1-2.474 0l-6.25-6.25A1.75 1.75 0 0 1 1 7.775Zm1.5 0c0 .066.026.13.073.177l6.25 6.25a.25.25 0 0 0 .354 0l5.025-5.025a.25.25 0 0 0 0-.354l-6.25-6.25a.25.25 0 0 0-.177-.073H2.75a.25.25 0 0 0-.25.25ZM6 5a1 1 0 1 1 0 2 1 1 0 0 1 0-2Z";
 const KEY = "M10.5 0a5.499 5.499 0 00-5.243 7.148L.436 11.97a1.489 1.489 0 00-.436 1.053v1.487C0 15.328.672 16 1.5 16h1.487c.395 0 .774-.157 1.054-.436l.31-.311a.75.75 0 00.22-.53v-.807h.807a.75.75 0 00.53-.22l.716-.716a.75.75 0 00.22-.53v-.807h.462l4.822-4.821A5.499 5.499 0 0010.5 0zm1.5 4.75a1 1 0 11-2 0 1 1 0 012 0z";
+// Octicon database-16.
+const DATABASE = "M1 3.5c0-.626.292-1.165.7-1.59.406-.422.956-.767 1.579-1.041C4.525.32 6.195 0 8 0c1.805 0 3.475.32 4.722.869.622.274 1.172.62 1.578 1.04.408.426.7.965.7 1.591v9c0 .626-.292 1.165-.7 1.59-.406.422-.956.767-1.579 1.041C11.476 15.68 9.806 16 8 16c-1.805 0-3.475-.32-4.721-.869-.623-.274-1.173-.62-1.579-1.04-.408-.426-.7-.965-.7-1.591Zm1.5 0c0 .133.058.318.282.551.227.237.591.483 1.101.707C4.898 5.205 6.353 5.5 8 5.5c1.646 0 3.101-.295 4.118-.742.508-.224.873-.471 1.1-.708.224-.232.282-.417.282-.55 0-.133-.058-.318-.282-.551-.227-.237-.591-.483-1.101-.707C11.102 1.795 9.647 1.5 8 1.5c-1.646 0-3.101.295-4.118.742-.508.224-.873.471-1.1.708-.224.232-.282.417-.282.55Zm0 4.5c0 .133.058.318.282.551.227.237.591.483 1.101.707C4.898 9.705 6.353 10 8 10c1.646 0 3.101-.295 4.118-.742.508-.224.873-.471 1.1-.708.224-.232.282-.417.282-.55V5.724c-.241.15-.503.286-.778.407C11.475 6.68 9.805 7 8 7c-1.805 0-3.475-.32-4.721-.869a6.15 6.15 0 0 1-.779-.407Zm0 2.225V12.5c0 .133.058.318.282.55.227.237.592.484 1.1.708 1.016.447 2.471.742 4.118.742 1.647 0 3.102-.295 4.117-.742.51-.224.874-.47 1.101-.707.224-.233.282-.418.282-.551v-2.275c-.241.15-.503.285-.778.406-1.247.549-2.917.869-4.722.869-1.805 0-3.475-.32-4.721-.869a6.327 6.327 0 0 1-.779-.406Z";
 const MERGE = "M5.45 5.154A4.25 4.25 0 0 0 9.25 9.25v2.378a2.251 2.251 0 1 1-1.5 0V9.25A2.75 2.75 0 0 1 5.45 6.659l-.776-.776a.75.75 0 0 1 1.06-1.06l.716.716v-.385zm.01 5.096a.75.75 0 1 0-1.5 0 .75.75 0 0 0 1.5 0zM9.25 5.5a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5zm0-3a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5z";
 
 /** Normalize free text into a lowercase-kebab topic slug (server-validated too). */
@@ -1868,6 +1871,143 @@ function DeployKeysSection({ token, handle, repoName, isOwner }: {
   );
 }
 
+// ── Git LFS locks (#305) ──────────────────────────────────────────────────────
+
+function LfsLocksSection({ token, handle, repoName, isOwner }: { token: string; handle: string; repoName: string; isOwner: boolean }) {
+  return (
+    <div>
+      <SectionHeader
+        title="Git LFS"
+        description="Large files, such as models, Photoshop files and audio, kept in Git LFS instead of in the repository's history."
+      />
+      {isOwner ? (
+        <LfsLocksPanel token={token} handle={handle} repoName={repoName} />
+      ) : (
+        <p className="text-fh-sm text-fh-fg-muted rounded-md border border-fh-border bg-fh-surface px-4 py-3">
+          Only the repository's admins can manage its Git LFS settings.
+        </p>
+      )}
+    </div>
+  );
+}
+
+/** The repository's locked files, for an admin to see and unlock. */
+function LfsLocksPanel({ token, handle, repoName }: { token: string; handle: string; repoName: string }) {
+  const [locks, setLocks] = useState<LfsLock[] | null>(null);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [pending, setPending] = useState<LfsLock | null>(null);
+  const [unlocking, setUnlocking] = useState(false);
+  const { toast } = useToast();
+
+  useEffect(() => {
+    listLfsLocks(token, handle, repoName)
+      .then((d) => { setLocks(d.locks); setNextCursor(d.nextCursor); })
+      .catch((err) => setError(
+        err instanceof ApiError && err.status === 404 ? "Git LFS is turned off on this server." : err instanceof Error ? err.message : "Couldn't load the locks",
+      ));
+  }, [token, handle, repoName]);
+
+  async function loadMore() {
+    if (!nextCursor) return;
+    try {
+      const d = await listLfsLocks(token, handle, repoName, { cursor: nextCursor });
+      setLocks((prev) => [...(prev ?? []), ...d.locks]);
+      setNextCursor(d.nextCursor);
+    } catch (err) {
+      toast(err instanceof Error ? err.message : "Couldn't load more locks", { tone: "danger" });
+    }
+  }
+
+  async function unlock() {
+    if (!pending) return;
+    setUnlocking(true);
+    try {
+      await unlockLfsFile(token, handle, repoName, pending.id);
+      setLocks((prev) => (prev ?? []).filter((l) => l.id !== pending.id));
+      toast(`Unlocked ${pending.path}`, { tone: "success" });
+      setPending(null);
+    } catch (err) {
+      toast(err instanceof Error ? err.message : "Couldn't unlock the file", { tone: "danger" });
+    } finally {
+      setUnlocking(false);
+    }
+  }
+
+  return (
+    <div data-testid="lfs-locks">
+      {error ? (
+        <p className="text-fh-sm text-fh-fg-muted rounded-md border border-fh-border bg-fh-surface px-4 py-3">{error}</p>
+      ) : locks === null ? (
+        <div className="bg-fh-surface border border-fh-border rounded-md divide-y divide-fh-border" aria-busy="true">
+          {[0, 1].map((i) => <div key={i} className="px-4 py-3"><Skeleton className="h-4 w-2/3" /></div>)}
+        </div>
+      ) : (
+        <LfsLocksView locks={locks} more={!!nextCursor} onMore={() => void loadMore()} onUnlock={setPending} />
+      )}
+      {pending && (
+        <ConfirmDialog
+          title={`Unlock ${pending.path}?`}
+          message={pending.mine ? <>Unlock your lock on this file? Anyone who can write to the repository can change it again.</> : (
+            <>
+              @{pending.owner.handle} locked this file <RelativeTime date={pending.lockedAt} />. Unlocking it lets anyone who can
+              write to this repository change it again, and @{pending.owner.handle} could lose work they haven&apos;t pushed yet.
+            </>
+          )}
+          confirmLabel="Unlock"
+          loading={unlocking}
+          onConfirm={() => void unlock()}
+          onCancel={() => setPending(null)}
+        />
+      )}
+    </div>
+  );
+}
+
+/** The list itself: each locked file, who holds it and since when. */
+export function LfsLocksView({ locks, more, onMore, onUnlock }: {
+  locks: LfsLock[];
+  more: boolean;
+  onMore: () => void;
+  onUnlock: (lock: LfsLock) => void;
+}) {
+  return (
+    <>
+      <h3 className="text-fh-base font-semibold text-fh-fg mb-1">Locked files</h3>
+      <p className="text-fh-sm text-fh-fg-muted mb-3">
+        A locked file can only be changed by the person who locked it, on every branch, until it&apos;s unlocked. People lock a file
+        from its page, or with{" "}
+        <code className="font-mono text-fh-xs bg-fh-surface-muted rounded px-1.5 py-0.5">git lfs lock &lt;path&gt;</code>.
+      </p>
+      {locks.length === 0 ? (
+        <div className="bg-fh-surface border border-fh-border rounded-md">
+          <EmptyState icon={<Icon path={DATABASE} size={28} />} title="No locked files" description="Nobody holds a lock in this repository." />
+        </div>
+      ) : (
+        <div className="bg-fh-surface border border-fh-border rounded-md divide-y divide-fh-border">
+          {locks.map((l) => (
+            <div key={l.id} className="flex items-center gap-3 px-4 py-3">
+              <div className="min-w-0 flex-1">
+                <p className="font-mono text-fh-sm text-fh-fg break-all">{l.path}</p>
+                <p className="text-fh-xs text-fh-fg-muted mt-1">
+                  Locked by <a href={`/${l.owner.handle}`} className="font-semibold text-fh-fg hover:underline">@{l.owner.handle}</a>
+                  {l.mine && " (you)"} <RelativeTime date={l.lockedAt} />
+                </p>
+              </div>
+              {l.canUnlock && <Button variant="danger" size="sm" onClick={() => onUnlock(l)}>Unlock</Button>}
+            </div>
+          ))}
+        </div>
+      )}
+      {more && (
+        <div className="mt-3">
+          <Button variant="default" size="sm" onClick={onMore}>Show more</Button>
+        </div>
+      )}
+    </>
+  );
+}
+
 // ── Danger zone ───────────────────────────────────────────────────────────────
 
 function DangerSection({ token, handle, repoName, fullName, isOwner }: {
@@ -2294,7 +2434,7 @@ function MergePolicySection({
 
 // ── Main export ───────────────────────────────────────────────────────────────
 
-type SectionKey = "general" | "topics" | "collaborators" | "pulls" | "branches" | "tags" | "labels" | "webhooks" | "deploy-keys" | "danger";
+type SectionKey = "general" | "topics" | "collaborators" | "pulls" | "branches" | "tags" | "labels" | "webhooks" | "deploy-keys" | "lfs" | "danger";
 
 export function RepoSettingsTab({ token, handle, repoName, canAdmin }: Props) {
   const [section, setSection] = useState<SectionKey>("general");
@@ -2313,6 +2453,7 @@ export function RepoSettingsTab({ token, handle, repoName, canAdmin }: Props) {
     { key: "labels", label: "Labels", icon: LABEL },
     { key: "webhooks", label: "Webhooks", icon: WEBHOOK },
     { key: "deploy-keys", label: "Deploy keys", icon: KEY },
+    { key: "lfs", label: "Git LFS", icon: DATABASE },
     { key: "danger", label: "Danger zone", icon: ALERT, danger: true },
   ];
 
@@ -2375,6 +2516,7 @@ export function RepoSettingsTab({ token, handle, repoName, canAdmin }: Props) {
         {section === "labels" && <LabelsSection token={token} handle={handle} repoName={repoName} />}
         {section === "webhooks" && <WebhooksSection token={token} handle={handle} repoName={repoName} />}
         {section === "deploy-keys" && <DeployKeysSection token={token} handle={handle} repoName={repoName} isOwner={isOwner} />}
+        {section === "lfs" && <LfsLocksSection token={token} handle={handle} repoName={repoName} isOwner={isOwner} />}
         {section === "danger" && <DangerSection token={token} handle={handle} repoName={repoName} fullName={fullName} isOwner={isOwner} />}
       </div>
     </div>
