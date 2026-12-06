@@ -94,7 +94,11 @@ const MOCK_REPO = {
   collaborators: [],
 };
 
+const LIMIT_BYTES = 1024 * 1024;
+const limitBefore = process.env["FORGEHUB_HANDLER_MAX_BYTES"];
+
 beforeAll(async () => {
+  process.env["FORGEHUB_HANDLER_MAX_BYTES"] = String(LIMIT_BYTES);
   repo = await createTestRepo("test/convert.git");
   sha = await makeCommit(
     repo.workDir,
@@ -107,13 +111,16 @@ beforeAll(async () => {
     },
     "models",
   );
-  bigSha = await makeCommit(repo.workDir, { "big.obj": "#".repeat(8 * 1024 * 1024 + 1) }, "a big model");
+  // One byte past the handler limit (fhr/limits.ts), set low for the test.
+  bigSha = await makeCommit(repo.workDir, { "big.obj": "#".repeat(LIMIT_BYTES + 1) }, "a big model");
   MOCK_REPO.storageKey = repo.storageKey;
   __setManifestForTests(MANIFEST);
   app = await createTestServer();
 }, 30_000);
 
 afterAll(async () => {
+  if (limitBefore === undefined) delete process.env["FORGEHUB_HANDLER_MAX_BYTES"];
+  else process.env["FORGEHUB_HANDLER_MAX_BYTES"] = limitBefore;
   __resetManifest();
   __resetOfficialHandlers();
   await repo.cleanup();
@@ -194,7 +201,7 @@ describe("GET /repos/:handle/:name/convert", () => {
   it("refuses a blob over the handler limit with the real size, without reading it", async () => {
     const res = await get(`path=big.obj&sha=${bigSha}&to=stl`);
     expect(res.statusCode).toBe(413);
-    expect(res.json()).toMatchObject({ size: 8 * 1024 * 1024 + 1, limit: 8 * 1024 * 1024 });
+    expect(res.json()).toMatchObject({ size: LIMIT_BYTES + 1, limit: LIMIT_BYTES });
     expect(imports).toHaveLength(0);
   });
 
@@ -237,10 +244,10 @@ describe("officialWasmConvert", () => {
   it("holds the intermediate GLB to the handler cap, not just the source", async () => {
     __setOfficialHandlerForTests("obj", {
       ...transcoder("obj", [".obj"]),
-      import: async () => ({ bytes: new Uint8Array(8 * 1024 * 1024 + 1) }),
+      import: async () => ({ bytes: new Uint8Array(LIMIT_BYTES + 1) }),
     });
     const r = await officialWasmConvert("a.obj", ".stl", Buffer.from("x"));
-    expect(r).toMatchObject({ kind: "too-large", limit: 8 * 1024 * 1024 });
+    expect(r).toMatchObject({ kind: "too-large", limit: LIMIT_BYTES });
     expect(exports).toHaveLength(0);
   });
 });

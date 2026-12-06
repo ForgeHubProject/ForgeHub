@@ -8,6 +8,7 @@ import { formatsInEffect, loadActiveFormats, readFormatsFile } from "./forge-for
 import { loadHandlerPins } from "./forge-handlers.js";
 import { firstHandlerForPathAndFormats } from "./handlers/index.js";
 import { officialMergingExtensions, officialWasmMerge } from "./fhr/official-handlers.js";
+import { handlerMaxBytes } from "./fhr/limits.js";
 
 const execFile = promisify(execFileCb);
 const MAX = 10 * 1024 * 1024;
@@ -213,7 +214,8 @@ function readStageBuffer(dir: string, stage: 1 | 2 | 3, file: string): Promise<B
     execFileCb(
       "git",
       ["show", `:${stage}:${file}`],
-      { cwd: dir, maxBuffer: MAX, encoding: "buffer" },
+      // A side over the handler limit reads as absent, and the file stays conflicted.
+      { cwd: dir, maxBuffer: handlerMaxBytes(), encoding: "buffer" },
       (err, stdout) => {
         resolve(err ? null : (stdout as unknown as Buffer));
       },
@@ -1509,17 +1511,6 @@ export async function resolveBlobSha(
   }
 }
 
-/**
- * The most bytes a blob may have and still be fed to the **semantic diff
- * engine**. The wasm handler takes a whole buffer, so /filediff and /compare
- * genuinely need every byte resident and are genuinely capped by this.
- *
- * It is not a policy ceiling on what ForgeHub will *serve*: /rawblob streams and
- * has no size limit at all, because a contributor who can push an arbitrarily
- * large file must be able to fetch it back. Do not reintroduce one there.
- */
-export const DIFF_BUFFER_MAX = MAX;
-
 /** What `git cat-file --batch-check` says about `<commit>:<path>`. */
 export type BlobStat =
   | { kind: "blob"; oid: string; size: number }
@@ -1726,14 +1717,18 @@ export async function readBlobAsBuffer(
   if (stat.kind === "not-blob") return { kind: "not-blob" };
   if (stat.kind === "invalid") return { kind: "invalid", message: stat.message };
   if (stat.kind === "error") return { kind: "error" };
-  if (stat.size > DIFF_BUFFER_MAX) return { kind: "too-large", size: stat.size };
+  // The semantic engine takes whole buffers, so this read is capped by the
+  // handler limit (fhr/limits.ts). It is not a ceiling on what ForgeHub serves:
+  // /rawblob streams any size. Do not reintroduce one there.
+  const limit = handlerMaxBytes();
+  if (stat.size > limit) return { kind: "too-large", size: stat.size };
 
   const cwd = bareRepoPathFromKey(storageKey);
   return new Promise((resolve) => {
     execFileCb(
       "git",
       ["--git-dir", cwd, "cat-file", "blob", stat.oid],
-      { cwd, maxBuffer: DIFF_BUFFER_MAX, encoding: "buffer" },
+      { cwd, maxBuffer: limit, encoding: "buffer" },
       (err, stdout) => {
         resolve(err ? { kind: "error" } : { kind: "ok", buf: stdout as unknown as Buffer });
       },

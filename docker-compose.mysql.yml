@@ -77,6 +77,8 @@ services:
       CI_MAX_LOG_BYTES: "${CI_MAX_LOG_BYTES:-}"
       AVATAR_MAX_BYTES: "${AVATAR_MAX_BYTES:-}"
       FORGEHUB_RAWBLOB_MAX_BYTES: "${FORGEHUB_RAWBLOB_MAX_BYTES:-}"
+      FORGEHUB_HANDLER_MAX_BYTES: "${FORGEHUB_HANDLER_MAX_BYTES:-}"
+      FHR_WASM_TIMEOUT_MS: "${FHR_WASM_TIMEOUT_MS:-}"
     ports:
       - "${WEB_PORT:-8080}:80"
       # SSH git transport: uncomment when FORGEHUB_SSH_PORT is set.

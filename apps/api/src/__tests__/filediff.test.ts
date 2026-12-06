@@ -4,7 +4,7 @@
  *
  * FHR's manifest is the authority for the semantic gate (stubbed here via the
  * manifest test hook so ".gltf" resolves officially without a network call).
- * The wasm engine itself is mocked (officialWasmDiff) so these endpoint tests
+ * The wasm engine itself is mocked (officialWasmDiffOutcome) so these endpoint tests
  * assert routing/gating/SHAs deterministically without a real wasm build. The
  * built-in TS fallback has been retired from this path (#74): when the official
  * handler can't run, the endpoint returns 503 — never a substitute engine.
@@ -23,14 +23,14 @@ vi.mock("../prisma.js", () => ({
 // wasm compute so tests don't depend on a real wasm build.
 vi.mock("../fhr/official-handlers.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../fhr/official-handlers.js")>();
-  return { ...actual, officialWasmDiff: vi.fn() };
+  return { ...actual, officialWasmDiffOutcome: vi.fn() };
 });
 
 import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import type { FastifyInstance } from "fastify";
 import { prisma } from "../prisma.js";
-import { officialWasmDiff } from "../fhr/official-handlers.js";
+import { officialWasmDiffOutcome } from "../fhr/official-handlers.js";
 import { __setManifestForTests, __resetManifest } from "../fhr/manifest.js";
 import { createTestRepo, makeCommit, type TestRepo } from "./helpers/git.js";
 import { createTestServer } from "./helpers/server.js";
@@ -50,6 +50,7 @@ const MANIFEST = `
 
 // A deterministic StructuredDiff the mocked wasm engine returns.
 const DETERMINISTIC_DIFF = {
+  kind: "ok" as const,
   diff: {
     version: "1.0" as const,
     format: "gltf-scene",
@@ -79,10 +80,12 @@ let restoredSha: string;
 let renameSha: string;
 let renameEditSha: string;
 
-// One byte past the 10 MiB the API is willing to hold in memory (#157). The
-// content is irrelevant — nothing ever parses it, because both routes refuse it
-// on the pre-flight size alone.
-const OVERSIZE_BYTES = 10 * 1024 * 1024 + 1;
+// Past the handler limit (fhr/limits.ts), set low here so the file stays small
+// (#157, FHR#74). The content is irrelevant — nothing ever parses it, because
+// both routes refuse it on the pre-flight size alone.
+const LIMIT_BYTES = 1024 * 1024;
+const OVERSIZE_BYTES = 1.5 * 1024 * 1024;
+const limitBefore = process.env["FORGEHUB_HANDLER_MAX_BYTES"];
 
 const MOCK_REPO = {
   id: "repo-1",
@@ -94,6 +97,7 @@ const MOCK_REPO = {
 } as const;
 
 beforeAll(async () => {
+  process.env["FORGEHUB_HANDLER_MAX_BYTES"] = String(LIMIT_BYTES);
   repo = await createTestRepo("test/filediff.git");
   baseSha = await makeCommit(
     repo.workDir,
@@ -146,6 +150,8 @@ beforeAll(async () => {
 }, 30_000);
 
 afterAll(async () => {
+  if (limitBefore === undefined) delete process.env["FORGEHUB_HANDLER_MAX_BYTES"];
+  else process.env["FORGEHUB_HANDLER_MAX_BYTES"] = limitBefore;
   __resetManifest();
   await repo.cleanup();
   await app.close();
@@ -154,7 +160,7 @@ afterAll(async () => {
 beforeEach(() => {
   vi.mocked(prisma.repo.findFirst).mockResolvedValue(MOCK_REPO as never);
   __setManifestForTests(MANIFEST);
-  vi.mocked(officialWasmDiff).mockResolvedValue(DETERMINISTIC_DIFF);
+  vi.mocked(officialWasmDiffOutcome).mockResolvedValue(DETERMINISTIC_DIFF);
 });
 
 function get(query: string) {
@@ -187,11 +193,36 @@ describe("GET /repos/:handle/:name/filediff", () => {
   });
 
   it("503s when the official wasm handler is unavailable — no built-in fallback (#74)", async () => {
-    vi.mocked(officialWasmDiff).mockResolvedValueOnce(null);
+    vi.mocked(officialWasmDiffOutcome).mockResolvedValueOnce({ kind: "unavailable" });
     const res = await get(`path=model.gltf&sha=${headSha}`);
     expect(res.statusCode).toBe(503);
     // The response must not carry a substitute engine's answer.
     expect(res.json().engine).toBeUndefined();
+  });
+
+  it("413s with the offload reason when the handler runs past its timeout (FHR#74)", async () => {
+    // Too heavy to finish in time is answered like too large: the file view
+    // shows the same card, offering to compute the diff on the reader's machine.
+    vi.mocked(officialWasmDiffOutcome).mockResolvedValueOnce({ kind: "timed-out", timeoutMs: 5000 });
+    const res = await get(`path=model.gltf&sha=${headSha}`);
+    expect(res.statusCode).toBe(413);
+    expect(res.json()).toMatchObject({ reason: "timed-out", timeoutMs: 5000, path: "model.gltf" });
+    expect(res.json().error).toBe("The server stopped this diff after 5 s");
+  });
+
+  it("413s when the handler itself finds a side over the limit", async () => {
+    vi.mocked(officialWasmDiffOutcome).mockResolvedValueOnce({ kind: "too-large", size: 3 * 1024 * 1024, limit: LIMIT_BYTES });
+    const res = await get(`path=model.gltf&sha=${headSha}`);
+    expect(res.statusCode).toBe(413);
+    expect(res.json()).toMatchObject({ reason: "too-large", size: 3 * 1024 * 1024, limit: LIMIT_BYTES });
+  });
+
+  it("503s with Retry-After when too much is waiting for the handler", async () => {
+    vi.mocked(officialWasmDiffOutcome).mockResolvedValueOnce({ kind: "busy" });
+    const res = await get(`path=model.gltf&sha=${headSha}`);
+    expect(res.statusCode).toBe(503);
+    expect(res.headers["retry-after"]).toBe("5");
+    expect(res.json().reason).toBe("busy");
   });
 
   it("400s without required params", async () => {
@@ -210,7 +241,7 @@ describe("GET /repos/:handle/:name/filediff", () => {
   it("returns a format-not-enabled CTA for an official ext the repo hasn't opted in (#73 case 1)", async () => {
     // ".glb" is official per the manifest but absent from .forge/formats at
     // this commit — a fixable state, answered 200 with the hint commands.
-    vi.mocked(officialWasmDiff).mockClear();
+    vi.mocked(officialWasmDiffOutcome).mockClear();
     const res = await get(`path=models/Untitled.glb&sha=${notEnabledSha}`);
     expect(res.statusCode).toBe(200);
     expect(res.json()).toEqual({
@@ -221,7 +252,7 @@ describe("GET /repos/:handle/:name/filediff", () => {
       hint: ["forge formats add .glb", "forge formats ignore .glb"],
     });
     // No handler ever runs for a not-enabled file — messaging only.
-    expect(vi.mocked(officialWasmDiff)).not.toHaveBeenCalled();
+    expect(vi.mocked(officialWasmDiffOutcome)).not.toHaveBeenCalled();
   });
 
   it("404s for an opted-in but non-official extension (the manifest is the authority, not opt-in alone)", async () => {
@@ -241,16 +272,17 @@ describe("GET /repos/:handle/:name/filediff", () => {
   it("413s — not 404s — for a file too large to hold in memory, and names the real size (#157)", async () => {
     // The wasm engine takes whole buffers, so this route is genuinely capped.
     // The file is present and browsable; calling it "not found" was the lie.
-    vi.mocked(officialWasmDiff).mockClear();
+    vi.mocked(officialWasmDiffOutcome).mockClear();
     const res = await get(`path=huge.gltf&sha=${oversizeSha}`);
     expect(res.statusCode).toBe(413);
     const body = res.json();
     expect(body.size).toBe(OVERSIZE_BYTES);
-    expect(body.limit).toBe(10 * 1024 * 1024);
+    expect(body.limit).toBe(LIMIT_BYTES);
     expect(body.path).toBe("huge.gltf");
-    expect(body.error).toMatch(/too large/i);
+    expect(body.reason).toBe("too-large");
+    expect(body.error).toBe("The server diffs files up to 1 MB, and this one is 1.5 MB");
     // Nothing was ever handed to the engine.
-    expect(vi.mocked(officialWasmDiff)).not.toHaveBeenCalled();
+    expect(vi.mocked(officialWasmDiffOutcome)).not.toHaveBeenCalled();
   });
 
   it("400s — not 413s — for a malformed request whose other side is over the cap", async () => {
@@ -259,13 +291,13 @@ describe("GET /repos/:handle/:name/filediff", () => {
     // answered 413 "File too large to diff" — reporting a size limit as the
     // reason a malformed request failed, and naming a limit the caller never
     // came close to violating on the side they got wrong.
-    vi.mocked(officialWasmDiff).mockClear();
+    vi.mocked(officialWasmDiffOutcome).mockClear();
     const res = await get(
       `path=huge.gltf&sha=${oversizeSha}&base=${encodeURIComponent(`${baseSha}\0x`)}`,
     );
     expect(res.statusCode).toBe(400);
     expect(res.json().error).toMatch(/invalid/i);
-    expect(vi.mocked(officialWasmDiff)).not.toHaveBeenCalled();
+    expect(vi.mocked(officialWasmDiffOutcome)).not.toHaveBeenCalled();
   });
 
   it("404s for a head path that is a DIRECTORY instead of calling the file deleted (#157)", async () => {
@@ -274,12 +306,12 @@ describe("GET /repos/:handle/:name/filediff", () => {
     // floor: the head became an empty buffer, the readable base diffed against
     // it, and the response said the file had been DELETED. It was not deleted;
     // the path is not a file.
-    vi.mocked(officialWasmDiff).mockClear();
+    vi.mocked(officialWasmDiffOutcome).mockClear();
     const res = await get(`path=swap.gltf&sha=${dirSha}&base=${fileSha}`);
     expect(res.statusCode).toBe(404);
     expect(res.json()).toEqual({ error: "Path is not a file at this commit", path: "swap.gltf" });
     // And the engine was never handed a fabricated empty head.
-    expect(vi.mocked(officialWasmDiff)).not.toHaveBeenCalled();
+    expect(vi.mocked(officialWasmDiffOutcome)).not.toHaveBeenCalled();
   });
 
   it("still diffs a file whose BASE path was a directory, as an addition", async () => {
@@ -290,7 +322,7 @@ describe("GET /repos/:handle/:name/filediff", () => {
     const res = await get(`path=swap.gltf&sha=${restoredSha}&base=${dirSha}`);
     expect(res.statusCode).toBe(200);
     expect(res.json().engine).toBe("wasm");
-    const [, , baseBlob] = vi.mocked(officialWasmDiff).mock.calls.at(-1)!;
+    const [, , baseBlob] = vi.mocked(officialWasmDiffOutcome).mock.calls.at(-1)!;
     expect(baseBlob.length).toBe(0);
   });
 
@@ -319,43 +351,43 @@ function rawblob(query: string) {
 
 describe("GET /repos/:handle/:name/filediff — renamed files (#201)", () => {
   const sentToEngine = () => {
-    const [, , baseBlob, headBlob] = vi.mocked(officialWasmDiff).mock.calls[0]!;
+    const [, , baseBlob, headBlob] = vi.mocked(officialWasmDiffOutcome).mock.calls[0]!;
     return { base: Buffer.from(baseBlob).toString("utf8"), head: Buffer.from(headBlob).toString("utf8") };
   };
 
   it("diffs a pure rename against the file at its OLD path, so both sides are identical", async () => {
-    vi.mocked(officialWasmDiff).mockClear();
+    vi.mocked(officialWasmDiffOutcome).mockClear();
     const res = await get(`path=moved/orig.gltf&sha=${renameSha}&basePath=orig.gltf`);
     expect(res.statusCode).toBe(200);
     expect(sentToEngine()).toEqual({ base: gltf(7), head: gltf(7) });
   });
 
   it("diffs a rename plus edit as old content vs new content", async () => {
-    vi.mocked(officialWasmDiff).mockClear();
+    vi.mocked(officialWasmDiffOutcome).mockClear();
     const res = await get(`path=moved/orig-edit.gltf&sha=${renameEditSha}&basePath=orig-edit.gltf`);
     expect(res.statusCode).toBe(200);
     expect(sentToEngine()).toEqual({ base: gltf(8), head: gltf(9) });
   });
 
   it("defaults basePath to path: without it a rename still reads an empty base (unchanged behaviour)", async () => {
-    vi.mocked(officialWasmDiff).mockClear();
+    vi.mocked(officialWasmDiffOutcome).mockClear();
     const res = await get(`path=moved/orig.gltf&sha=${renameSha}`);
     expect(res.statusCode).toBe(200);
     expect(sentToEngine()).toEqual({ base: "", head: gltf(7) });
   });
 
   it("leaves modified files alone when basePath equals path", async () => {
-    vi.mocked(officialWasmDiff).mockClear();
+    vi.mocked(officialWasmDiffOutcome).mockClear();
     const res = await get(`path=model.gltf&sha=${headSha}&basePath=model.gltf`);
     expect(res.statusCode).toBe(200);
     expect(sentToEngine()).toEqual({ base: gltf(0), head: gltf(5) });
   });
 
   it("400s for a NUL in basePath, as it does for path", async () => {
-    vi.mocked(officialWasmDiff).mockClear();
+    vi.mocked(officialWasmDiffOutcome).mockClear();
     const res = await get(`path=moved/orig.gltf&sha=${renameSha}&basePath=${encodeURIComponent("orig.gltf\0x")}`);
     expect(res.statusCode).toBe(400);
-    expect(vi.mocked(officialWasmDiff)).not.toHaveBeenCalled();
+    expect(vi.mocked(officialWasmDiffOutcome)).not.toHaveBeenCalled();
   });
 });
 
@@ -466,19 +498,19 @@ describe("GET /repos/:handle/:name/filediff without a formats list", () => {
   });
 
   it("diffs an official format with its handler when the repo lists no formats", async () => {
-    vi.mocked(officialWasmDiff).mockClear();
+    vi.mocked(officialWasmDiffOutcome).mockClear();
     const res = await get(`path=models/ship.glb&sha=${plainHeadSha}`);
     expect(res.statusCode).toBe(200);
     expect(res.json().handlerId).toBe("gltf-scene");
-    expect(vi.mocked(officialWasmDiff)).toHaveBeenCalledOnce();
+    expect(vi.mocked(officialWasmDiffOutcome)).toHaveBeenCalledOnce();
   });
 
   it("gives an ignored format the plain fallback, with no nudge to turn it on", async () => {
-    vi.mocked(officialWasmDiff).mockClear();
+    vi.mocked(officialWasmDiffOutcome).mockClear();
     const res = await get(`path=models/ship.glb&sha=${ignoreSha}`);
     expect(res.statusCode).toBe(404);
     expect(res.json()).toEqual({ error: "No semantic handler for this file" });
-    expect(vi.mocked(officialWasmDiff)).not.toHaveBeenCalled();
+    expect(vi.mocked(officialWasmDiffOutcome)).not.toHaveBeenCalled();
   });
 
   it("keeps every other official format on beside an ignore-only list", async () => {

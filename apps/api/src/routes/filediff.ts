@@ -1,5 +1,5 @@
 import { extname } from "node:path";
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyReply } from "fastify";
 import { canRead, resolveRepo } from "../repo-access.js";
 import {
   git,
@@ -7,11 +7,11 @@ import {
   statBlob,
   openBlobStream,
   formatsAtCommit,
-  DIFF_BUFFER_MAX,
 } from "../git-utils.js";
 import type { BlobReadResult } from "../git-utils.js";
 import { rawblobMaxBytes, RAWBLOB_SHARED_MAX_AGE_SECONDS } from "../rawblob-limits.js";
-import { officialHandlerId, officialWasmDiff } from "../fhr/official-handlers.js";
+import { officialHandlerId, officialWasmDiffOutcome } from "../fhr/official-handlers.js";
+import { formatSize, handlerMaxBytes } from "../fhr/limits.js";
 
 // Semantic diff for a single file across one commit, computed on demand from
 // the two git blobs. This is the bridge that lets the commit/PR file views show
@@ -117,14 +117,7 @@ export async function fileDiffRoutes(app: FastifyInstance) {
       // real reason and carries the real size, so the client can say something
       // true and a bug report can quote a number.
       const oversized = [headRead, baseRead].find((r) => r.kind === "too-large");
-      if (oversized?.kind === "too-large") {
-        return reply.status(413).send({
-          error: "File too large to diff",
-          path: filePath,
-          size: oversized.size,
-          limit: DIFF_BUFFER_MAX,
-        });
-      }
+      if (oversized?.kind === "too-large") return tooLarge(reply, filePath, oversized.size, handlerMaxBytes());
       // A tree at the head path is not a file, and this route has known that
       // since the pre-flight — it just used to throw the answer away. Left
       // alone, a directory falls through as an empty head blob and the diff
@@ -156,8 +149,25 @@ export async function fileDiffRoutes(app: FastifyInstance) {
       // scene) can fetch the raw blobs via /rawblob to build geometry.
       const shas = { baseSha: baseSha ?? null, headSha: sha };
       try {
-        const official = await officialWasmDiff(filePath, activeExts, baseBlob, headBlob);
-        if (!official) {
+        const official = await officialWasmDiffOutcome(filePath, activeExts, baseBlob, headBlob);
+        if (official.kind === "too-large") return tooLarge(reply, filePath, official.size, official.limit);
+        if (official.kind === "timed-out") {
+          // Too heavy for the server to finish in time: the same answer as too
+          // large, so the file view offers to compute it on the reader's machine.
+          return reply.status(413).send({
+            error: `The server stopped this diff after ${Math.round(official.timeoutMs / 100) / 10} s`,
+            reason: "timed-out",
+            path: filePath,
+            timeoutMs: official.timeoutMs,
+          });
+        }
+        if (official.kind === "busy") {
+          return reply
+            .status(503)
+            .header("Retry-After", "5")
+            .send({ error: "The server is busy diffing other files like this one; try again in a moment", reason: "busy" });
+        }
+        if (official.kind !== "ok") {
           return reply.status(503).send({ error: "Official FHR handler unavailable and no local fallback" });
         }
         return {
@@ -380,5 +390,19 @@ function ifNoneMatchHits(header: string | string[] | undefined, etag: string): b
   return raw.split(",").some((candidate) => {
     const value = strip(candidate);
     return value === "*" || value === etag;
+  });
+}
+
+/**
+ * 413 for a file over the handler limit (fhr/limits.ts): its real size and the
+ * limit, so the reader is told something true and a bug report can quote both.
+ */
+function tooLarge(reply: FastifyReply, path: string, size: number, limit: number) {
+  return reply.status(413).send({
+    error: `The server diffs files up to ${formatSize(limit)}, and this one is ${formatSize(size)}`,
+    reason: "too-large",
+    path,
+    size,
+    limit,
   });
 }

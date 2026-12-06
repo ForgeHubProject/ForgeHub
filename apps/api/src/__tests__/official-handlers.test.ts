@@ -2,9 +2,12 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import {
   officialHandlerId,
   officialWasmDiff,
+  officialWasmDiffOutcome,
   __resetOfficialHandlers,
   type OfficialHandlerDeps,
 } from "../fhr/official-handlers.js";
+import { DEFAULT_HANDLER_MAX_BYTES } from "../fhr/limits.js";
+import { WasmBusyError, WasmTimeoutError } from "../fhr/wasm-runtime.js";
 import { __setManifestForTests, __resetManifest } from "../fhr/manifest.js";
 import type { StructuredDiff } from "../handlers/types.js";
 
@@ -39,6 +42,43 @@ beforeEach(() => {
 });
 afterEach(() => __resetManifest());
 
+describe("officialWasmDiffOutcome", () => {
+  const throwing = (err: Error) =>
+    deps({ instantiate: vi.fn(async () => ({ diff: async () => { throw err; } })) });
+
+  it("says a side is too large, with its size and the limit, without loading the handler", async () => {
+    const before = process.env["FORGEHUB_HANDLER_MAX_BYTES"];
+    process.env["FORGEHUB_HANDLER_MAX_BYTES"] = "1000";
+    try {
+      const d = deps();
+      const res = await officialWasmDiffOutcome("model.gltf", gltfExts, Buffer.alloc(10), Buffer.alloc(1001), d);
+      expect(res).toEqual({ kind: "too-large", size: 1001, limit: 1000 });
+      expect(d.instantiate).not.toHaveBeenCalled();
+    } finally {
+      if (before === undefined) delete process.env["FORGEHUB_HANDLER_MAX_BYTES"];
+      else process.env["FORGEHUB_HANDLER_MAX_BYTES"] = before;
+    }
+  });
+
+  it("says the handler timed out, and how long it was given", async () => {
+    const d = throwing(new WasmTimeoutError("gltf-scene", 5000, "diff"));
+    const res = await officialWasmDiffOutcome("model.gltf", gltfExts, Buffer.from("a"), Buffer.from("b"), d);
+    expect(res).toEqual({ kind: "timed-out", timeoutMs: 5000 });
+  });
+
+  it("says the handler is busy when too much is waiting for it", async () => {
+    const d = throwing(new WasmBusyError("gltf-scene"));
+    const res = await officialWasmDiffOutcome("model.gltf", gltfExts, Buffer.from("a"), Buffer.from("b"), d);
+    expect(res).toEqual({ kind: "busy" });
+  });
+
+  it("is unavailable when the handler refuses the input", async () => {
+    const d = throwing(new Error("bad gltf"));
+    const res = await officialWasmDiffOutcome("model.gltf", gltfExts, Buffer.from("a"), Buffer.from("b"), d);
+    expect(res).toEqual({ kind: "unavailable" });
+  });
+});
+
 describe("officialHandlerId", () => {
   it("maps official glTF extensions, case-insensitively", async () => {
     expect(await officialHandlerId(".gltf")).toBe("gltf-scene");
@@ -69,8 +109,8 @@ describe("officialWasmDiff", () => {
     expect(res).toBeNull();
   });
 
-  it("skips wasm for oversized blobs (DoS guard)", async () => {
-    const big = Buffer.alloc(9 * 1024 * 1024);
+  it("skips wasm for blobs over the handler limit (DoS guard)", async () => {
+    const big = Buffer.alloc(DEFAULT_HANDLER_MAX_BYTES + 1);
     const d = deps();
     const res = await officialWasmDiff("model.gltf", gltfExts, big, Buffer.from("b"), d);
     expect(res).toBeNull();

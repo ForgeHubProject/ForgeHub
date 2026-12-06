@@ -156,10 +156,10 @@ describe("assessBrowserTier (capability detection)", () => {
     if (!a.available) expect(a.reason).toContain("too large");
   });
 
-  // Regression (#185/#177): unpinned from the server's MAX_WASM_BYTES once the
-  // browser ran its wasm call in a killable Worker instead of the main thread.
-  it("is independent of the server's wasm ceiling", () => {
-    expect(TIER_B_MAX_BLOB_BYTES).toBe(32 * 1024 * 1024);
+  // Regression (#185/#177, FHR#74): unpinned from the server's limit once the
+  // browser ran its wasm call in a killable Worker, then sized by measurement.
+  it("takes 100 MiB per revision, well past the server's 32 MiB", () => {
+    expect(TIER_B_MAX_BLOB_BYTES).toBe(100 * 1024 * 1024);
   });
 
   it("allows a pair whose combined size exceeds one blob's ceiling", () => {

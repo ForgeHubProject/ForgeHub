@@ -270,8 +270,9 @@ export function FhrFileDiffViewer({
           setStatus("fallback");
           return;
         }
-        // 413: the server refused (file over DIFF_BUFFER_MAX) — offer the
-        // offload options instead of a dead-end message (#185).
+        // 413: the server won't diff this file — over its handler limit, or
+        // too slow to finish in time (FHR#74). Offer the offload options
+        // instead of a dead-end message (#185).
         if (tier === "server" && e instanceof ApiError && e.status === 413) {
           setMessage(e.message);
           setStatus("too-large");

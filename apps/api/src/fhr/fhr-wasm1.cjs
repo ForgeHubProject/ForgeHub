@@ -133,7 +133,7 @@ async function instantiateFhr1(module, onLog = () => {}) {
   memory = x.memory;
   if (typeof x._initialize === "function") x._initialize();
 
-  return function call(op, blobs = [], params = {}) {
+  function call(op, blobs = [], params = {}) {
     const request = encodeRequest(op, blobs, params);
     const ptr = x.fhr_alloc(request.length) >>> 0;
     // Each call into the module may grow its memory: view it afresh every time.
@@ -149,7 +149,10 @@ async function instantiateFhr1(module, onLog = () => {}) {
     const response = new Uint8Array(x.memory.buffer, outPtr, outLen).slice();
     x.fhr_free(outPtr, outLen);
     return decodeResponse(response);
-  };
+  }
+  // The module's memory only ever grows: what the largest call so far needed.
+  call.memoryBytes = () => x.memory.buffer.byteLength;
+  return call;
 }
 
 module.exports = { isFhr1, instantiateFhr1, HandlerError, encodeRequest, decodeResponse, sandboxWasi };

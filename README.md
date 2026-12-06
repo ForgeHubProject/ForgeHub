@@ -118,6 +118,13 @@ What bounds the route instead is the layer that can see what it is limiting: the
 |--------|----------|-------------|
 | `GET` | `/repos/:handle/:name/compare?base=X&target=Y` | Handler-specific diff between two snapshots. Returns entity-level changes (glTF) or line-level changes (text) |
 
+FHR handlers take whole files, so the server limits how large a file it hands one for a semantic diff, merge, preview or conversion. Viewing and downloading are not limited. A file over the limit, or one whose diff runs past the timeout, gets a `413` saying which, and the file view offers to compute the diff in the reader's browser (up to 100 MiB per revision) or with `forge diff --web` (no limit).
+
+| Env | Effect |
+|-----|--------|
+| `FORGEHUB_HANDLER_MAX_BYTES` | Largest file, per side, the server hands an FHR handler. Default 32 MiB (33554432): measured on glTF, a worst-case diff at that size takes ~1.5 s and ~300 MB of handler memory, and a merge ~3.5 s. A value that isn't a whole number above 0 is logged and ignored. |
+| `FHR_WASM_TIMEOUT_MS` | How long one handler call may run before its worker is stopped. Default 5000. Raise it along with the limit; at 64 MiB a merge takes ~7 s. |
+
 ### Branches and tags
 
 | Method | Endpoint | Description |
