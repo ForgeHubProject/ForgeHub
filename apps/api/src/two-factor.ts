@@ -71,23 +71,26 @@ export function otpauthUri(secret: Buffer, handle: string): string {
   return `otpauth://totp/ForgeHub:${encodeURIComponent(handle)}?secret=${base32(secret)}&issuer=ForgeHub&algorithm=SHA1&digits=6&period=${TOTP_STEP_SECONDS}`;
 }
 
-function secretKey(): Buffer {
-  return Buffer.from(hkdfSync("sha256", process.env["JWT_SECRET"] ?? "", "", "forgehub totp secret", 32));
+/** One key per use, all from JWT_SECRET: `use` is HKDF's info string. */
+function secretKey(use: string): Buffer {
+  return Buffer.from(hkdfSync("sha256", process.env["JWT_SECRET"] ?? "", "", use, 32));
 }
 
-/** `iv.tag.ciphertext`, base64url. */
-export function encryptSecret(secret: Buffer): string {
+const TOTP_KEY = "forgehub totp secret";
+
+/** `iv.tag.ciphertext`, base64url. Another `use` than the TOTP one gets its own key (#319). */
+export function encryptSecret(secret: Buffer, use = TOTP_KEY): string {
   const iv = randomBytes(12);
-  const cipher = createCipheriv("aes-256-gcm", secretKey(), iv);
+  const cipher = createCipheriv("aes-256-gcm", secretKey(use), iv);
   const ct = Buffer.concat([cipher.update(secret), cipher.final()]);
   return [iv, cipher.getAuthTag(), ct].map((b) => b.toString("base64url")).join(".");
 }
 
 /** The secret, or null when it can't be read (JWT_SECRET changed, or tampered). */
-export function decryptSecret(stored: string): Buffer | null {
+export function decryptSecret(stored: string, use = TOTP_KEY): Buffer | null {
   try {
     const [iv, tag, ct] = stored.split(".").map((p) => Buffer.from(p, "base64url"));
-    const decipher = createDecipheriv("aes-256-gcm", secretKey(), iv);
+    const decipher = createDecipheriv("aes-256-gcm", secretKey(use), iv);
     decipher.setAuthTag(tag);
     return Buffer.concat([decipher.update(ct), decipher.final()]);
   } catch {

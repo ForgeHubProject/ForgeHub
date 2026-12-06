@@ -9,7 +9,10 @@ vi.mock("node:child_process", async (orig) => ({
   execFile: vi.fn(),
 }));
 vi.mock("../prisma.js", () => ({
-  prisma: { repo: { update: vi.fn(), updateMany: vi.fn() } },
+  prisma: {
+    repo: { update: vi.fn(), updateMany: vi.fn() },
+    githubImportToken: { findUnique: vi.fn(), deleteMany: vi.fn(async () => ({ count: 0 })), upsert: vi.fn() },
+  },
 }));
 vi.mock("../git-storage.js", () => ({
   bareRepoPathFromKey: (key: string) => `/srv/git/${key}`,
@@ -27,10 +30,14 @@ import type { FastifyInstance } from "fastify";
 import { prisma } from "../prisma.js";
 import { branchExists, setDefaultBranch } from "../git-utils.js";
 import { runPostReceiveEffects } from "../git-push-shared.js";
+import { encryptSecret } from "../two-factor.js";
 import {
-  failInterruptedImports, fetchGithubOrg, fetchGithubRepo, ImportError, MAX_IMPORT_KB, MAX_ORG_REPO_PAGES, parseGithubOrg,
-  parseGithubRepo, runGithubImport, type GithubRepo,
+  failInterruptedImports, fetchGithubOrg, fetchGithubRepo, fetchPullHeads, ImportError, importTokenFor, keepImportToken, MAX_IMPORT_KB,
+  MAX_ORG_REPO_PAGES, parseGithubOrg, parseGithubRepo, runGithubImport, type GithubRepo,
 } from "../github-import.js";
+
+/** A person's own GitHub token, given for one import (#319). */
+const PERSON = "github_pat_person_0123456789";
 
 describe("parseGithubRepo", () => {
   it.each([
@@ -107,10 +114,10 @@ describe("fetchGithubRepo", () => {
     answer(200, publicRepo);
     expect(await fetchGithubRepo("octocat", "hello-world")).toEqual({
       owner: "octocat", name: "Hello-World", description: "My first repository", topics: ["demo", "3d"], defaultBranch: "master",
-      archived: false,
+      archived: false, private: false,
     });
     const [url, init] = fetchMock.mock.calls[0]!;
-    expect(url).toBe("https://api.github.com/repos/octocat/hello-world");
+    expect(String(url)).toBe("https://api.github.com/repos/octocat/hello-world");
     expect(JSON.stringify(init.headers)).not.toMatch(/authorization/i);
   });
 
@@ -124,7 +131,7 @@ describe("fetchGithubRepo", () => {
     const e = await refusal(fetchGithubRepo("octocat", "secret"));
     expect(e).toBeInstanceOf(ImportError);
     expect(e!.status).toBe(404);
-    expect(e!.message).toMatch(/only public repositories/i);
+    expect(e!.message).toBe("There is no public repository at github.com/octocat/secret. To import a private one, give a GitHub token that can read it.");
   });
 
   it("refuses a repository marked private", async () => {
@@ -184,7 +191,7 @@ describe("fetchGithubRepo", () => {
       answer(200, { ...publicRepo, private: true });
       const e = await refusal(fetchGithubRepo("octocat", "Hello-World"));
       expect(e!.status).toBe(404);
-      expect(e!.message).toMatch(/only public repositories/i);
+      expect(e!.message).toMatch(/no public repository/i);
     });
 
     it("says the token was refused, without showing it", async () => {
@@ -208,12 +215,99 @@ describe("fetchGithubRepo", () => {
     fetchMock.mockRejectedValueOnce(new TypeError("fetch failed"));
     expect((await refusal(fetchGithubRepo("octocat", "Hello-World")))!.status).toBe(502);
   });
+
+  describe("with the person's own token (#319)", () => {
+    const privateRepo = { ...publicRepo, private: true, permissions: { pull: true } };
+    /** Every request this test made carried the person's token, never the server's. */
+    const onlyPersonsToken = () => {
+      expect(fetchMock).toHaveBeenCalled();
+      for (const [, init] of fetchMock.mock.calls) expect(init.headers.Authorization).toBe(`Bearer ${PERSON}`);
+    };
+    beforeEach(() => vi.stubEnv("FORGEHUB_GITHUB_TOKEN", "github_pat_server"));
+
+    it("sends it instead of the server's, and follows no redirect on its own", async () => {
+      answer(200, publicRepo);
+      expect(await fetchGithubRepo("octocat", "Hello-World", PERSON)).toMatchObject({ name: "Hello-World", private: false });
+      onlyPersonsToken();
+      expect(fetchMock.mock.calls[0]![1].redirect).toBe("manual");
+    });
+
+    it("brings a private repository its token can pull, marked private", async () => {
+      answer(200, privateRepo);
+      expect(await fetchGithubRepo("octocat", "Hello-World", PERSON)).toMatchObject({ name: "Hello-World", private: true });
+      onlyPersonsToken();
+    });
+
+    it.each([
+      ["can't pull it", { permissions: { pull: false } }],
+      ["says nothing of its permissions", { permissions: undefined }],
+    ])("refuses a private repository the token %s", async (_, extra) => {
+      answer(200, { ...privateRepo, ...extra });
+      const e = await refusal(fetchGithubRepo("octocat", "Hello-World", PERSON));
+      expect(e).toMatchObject({ status: 404, message: "Your GitHub token can't read a repository at github.com/octocat/Hello-World." });
+    });
+
+    it("never a private repository without it, even when the answer says it may be pulled", async () => {
+      answer(200, privateRepo);
+      expect(await refusal(fetchGithubRepo("octocat", "Hello-World"))).toMatchObject({ status: 404 });
+    });
+
+    it("says its token can't read a repository GitHub doesn't show it", async () => {
+      answer(404, { message: "Not Found" });
+      const e = await refusal(fetchGithubRepo("octocat", "secret", PERSON));
+      expect(e).toMatchObject({ status: 404, message: "Your GitHub token can't read a repository at github.com/octocat/secret." });
+    });
+
+    it("says its own token's hour is used up, not the server's", async () => {
+      answer(403, { message: "API rate limit exceeded" }, { "x-ratelimit-remaining": "0", "x-ratelimit-limit": "5000" });
+      const e = await refusal(fetchGithubRepo("octocat", "Hello-World", PERSON));
+      expect(e!.status).toBe(503);
+      expect(e!.message).toMatch(/^Your GitHub token has used up its 5,000 requests for the hour\. /);
+    });
+
+    it("says GitHub refused it, as the person's to fix, without showing it", async () => {
+      answer(401, { message: "Bad credentials" });
+      const e = await refusal(fetchGithubRepo("octocat", "Hello-World", PERSON));
+      expect(e).toMatchObject({ status: 400, message: "GitHub refused your token. It may have expired or been revoked: give a new one." });
+      expect(e!.message).not.toContain(PERSON);
+    });
+
+    it("follows a renamed repository's redirect on api.github.com, token and all", async () => {
+      fetchMock.mockResolvedValueOnce(new Response(null, { status: 301, headers: { location: "https://api.github.com/repositories/1296269" } }));
+      answer(200, publicRepo);
+      await expect(fetchGithubRepo("octocat", "hello", PERSON)).resolves.toMatchObject({ name: "Hello-World" });
+      expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual([
+        "https://api.github.com/repos/octocat/hello", "https://api.github.com/repositories/1296269",
+      ]);
+      onlyPersonsToken();
+    });
+
+    it.each(["https://evil.example/repos/octocat/hello", "http://api.github.com/repos/octocat/hello", "https://api.github.com.evil.example/x"])(
+      "never carries it to another host: a redirect to %s isn't followed",
+      async (location) => {
+        fetchMock.mockResolvedValueOnce(new Response(null, { status: 302, headers: { location } }));
+        answer(200, publicRepo);
+        expect(await refusal(fetchGithubRepo("octocat", "hello", PERSON))).toMatchObject({ status: 502, message: "Could not reach GitHub. Try again later." });
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it("stops after three redirects", async () => {
+      for (let i = 0; i < 4; i++) {
+        fetchMock.mockResolvedValueOnce(new Response(null, { status: 301, headers: { location: `https://api.github.com/repositories/${i}` } }));
+      }
+      expect(await refusal(fetchGithubRepo("octocat", "hello", PERSON))).toMatchObject({ status: 502 });
+      expect(fetchMock).toHaveBeenCalledTimes(4);
+    });
+  });
 });
 
 describe("runGithubImport", () => {
   const app = { log: { error: vi.fn() } } as unknown as FastifyInstance;
   const repo = { id: "repo-1", storageKey: "ada/hello.git" };
-  const source: GithubRepo = { owner: "octocat", name: "Hello-World", description: null, topics: [], defaultBranch: "master", archived: false };
+  const source: GithubRepo = {
+    owner: "octocat", name: "Hello-World", description: null, topics: [], defaultBranch: "master", archived: false, private: false,
+  };
 
   /** Answer the next git call the way promisify(execFile) expects. */
   function git(err: (Error & { killed?: boolean }) | null) {
@@ -284,6 +378,71 @@ describe("runGithubImport", () => {
     expect(JSON.stringify(opts.env)).not.toContain("github_pat_test");
   });
 
+  describe("with the person's own token (#319)", () => {
+    const header = `Authorization: Basic ${Buffer.from(`x-access-token:${PERSON}`).toString("base64")}`;
+    const gitCall = (i = 0) => vi.mocked(execFile).mock.calls[i]! as unknown as [string, string[], { env: NodeJS.ProcessEnv }];
+    /** git fails the way execFile reports it: its command line in the message, never its environment. */
+    function gitFails() {
+      vi.mocked(execFile).mockImplementationOnce(((cmd: string, args: string[], ...rest: unknown[]) => {
+        const line = [cmd, ...args].join(" ");
+        const err = Object.assign(new Error(`Command failed: ${line}\nfatal: could not read Username`), { cmd: line, killed: false });
+        (rest[rest.length - 1] as (e: unknown) => void)(err);
+      }) as never);
+    }
+    beforeEach(() => vi.stubEnv("FORGEHUB_GITHUB_TOKEN", "github_pat_server"));
+    afterEach(() => vi.unstubAllEnvs());
+
+    it("hands git the person's token as a github.com header in its environment, never on its command line", async () => {
+      git(null);
+      await runGithubImport(app, repo, "user-ada", { ...source, private: true }, PERSON);
+      const [, args, { env }] = gitCall();
+      expect(env).toMatchObject({ GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "http.https://github.com/.extraHeader", GIT_CONFIG_VALUE_0: header });
+      expect(args).toContain("credential.helper=");
+      expect(args).toContain("https://github.com/octocat/Hello-World.git");
+      expect(JSON.stringify(args)).not.toContain(PERSON);
+      expect(JSON.stringify(args)).not.toContain(header.slice("Authorization: Basic ".length));
+      // The server's is never sent alongside it.
+      expect(JSON.stringify(env)).not.toContain("github_pat_server");
+    });
+
+    it("without one, git gets no header", async () => {
+      git(null);
+      await runGithubImport(app, repo, "user-ada", source);
+      expect(gitCall()[2].env).not.toHaveProperty("GIT_CONFIG_VALUE_0");
+    });
+
+    it("so does the fetch of pull requests' heads", async () => {
+      git(null);
+      await fetchPullHeads("ada/hello.git", source, PERSON);
+      const [, args, { env }] = gitCall();
+      expect(args.slice(args.indexOf("--") + 1)).toEqual(["https://github.com/octocat/Hello-World.git", "+refs/pull/*/head:refs/pull/*/head"]);
+      expect(env).toMatchObject({ GIT_CONFIG_VALUE_0: header });
+      expect(JSON.stringify(args)).not.toContain(PERSON);
+    });
+
+    it("a failed fetch: the token is in neither the log nor the message, the person is asked for it again, and it's dropped", async () => {
+      gitFails();
+      await runGithubImport(app, repo, "user-ada", source, PERSON);
+      const logged = vi.mocked(app.log.error).mock.calls[0]! as unknown as [{ err: Error & { cmd: string } }, string];
+      const seen = `${logged[0].err.message} ${logged[0].err.cmd} ${logged[1]} ${JSON.stringify(logged)}`;
+      expect(seen).toContain("github.com/octocat/Hello-World");
+      expect(seen).not.toContain(PERSON);
+      expect(seen).not.toContain(header.slice("Authorization: Basic ".length));
+      const { data } = vi.mocked(prisma.repo.update).mock.calls[0]![0] as { data: { importStatus: string; importError: string } };
+      expect(data).toEqual({
+        importStatus: "failed",
+        importError: "Could not fetch github.com/octocat/Hello-World. It may have been deleted, made private, or changed during the import. Retry and give your GitHub token again.",
+      });
+      expect(prisma.githubImportToken.deleteMany).toHaveBeenCalledWith({ where: { repoId: "repo-1" } });
+    });
+
+    it("a fetch that went well keeps it, for the issues to come", async () => {
+      git(null);
+      await runGithubImport(app, repo, "user-ada", source, PERSON);
+      expect(prisma.githubImportToken.deleteMany).not.toHaveBeenCalled();
+    });
+  });
+
   it("leaves HEAD alone for an empty repository", async () => {
     git(null);
     vi.mocked(branchExists).mockResolvedValue(false);
@@ -327,6 +486,54 @@ describe("failInterruptedImports", () => {
       where: { importStatus: "importing" },
       data: { importStatus: "failed", importError: expect.stringMatching(/restarted/) },
     });
+  });
+
+  it("then drops the token of every import that failed, finished or stopped, and keeps those still to run (#319)", async () => {
+    vi.mocked(prisma.repo.updateMany).mockResolvedValue({ count: 0 } as never);
+    await failInterruptedImports();
+    expect(prisma.githubImportToken.deleteMany).toHaveBeenCalledWith({
+      where: {
+        repo: {
+          OR: [
+            { importStatus: "failed" },
+            { importStatus: null, issueImport: { is: null } },
+            { importStatus: null, issueImport: { OR: [{ stage: "done" }, { error: { not: null } }] } },
+          ],
+        },
+      },
+    });
+    // Marked failed first, so the restarted ones' tokens go too.
+    expect(vi.mocked(prisma.repo.updateMany).mock.invocationCallOrder.at(-1)!).toBeLessThan(
+      vi.mocked(prisma.githubImportToken.deleteMany).mock.invocationCallOrder.at(-1)!,
+    );
+  });
+});
+
+describe("a person's token, kept while their import runs (#319)", () => {
+  beforeEach(() => vi.clearAllMocks());
+
+  it("is stored encrypted, and read back", async () => {
+    await keepImportToken("repo-1", PERSON);
+    const { create, update } = vi.mocked(prisma.githubImportToken.upsert).mock.calls[0]![0] as { create: { repoId: string; token: string }; update: { token: string } };
+    expect(create.repoId).toBe("repo-1");
+    expect(create.token).not.toContain(PERSON);
+    expect(update.token).toBe(create.token);
+    vi.mocked(prisma.githubImportToken.findUnique).mockResolvedValueOnce({ token: create.token } as never);
+    expect(await importTokenFor("repo-1")).toBe(PERSON);
+  });
+
+  it("none given: null, for the server's own on a public repository", async () => {
+    vi.mocked(prisma.githubImportToken.findUnique).mockResolvedValueOnce(null);
+    expect(await importTokenFor("repo-1")).toBeNull();
+  });
+
+  it("one that can't be read any more is dropped, and the person is asked for it again", async () => {
+    // Sealed under another key: the TOTP secrets' one.
+    vi.mocked(prisma.githubImportToken.findUnique).mockResolvedValueOnce({ token: encryptSecret(Buffer.from(PERSON)) } as never);
+    await expect(importTokenFor("repo-1")).rejects.toMatchObject({
+      status: 409, message: "The GitHub token given for this import can't be read any more. Retry and give your token again.",
+    });
+    expect(prisma.githubImportToken.deleteMany).toHaveBeenCalledWith({ where: { repoId: "repo-1" } });
   });
 });
 
@@ -385,7 +592,7 @@ describe("fetchGithubOrg (#308)", () => {
     ]);
     expect(org).toMatchObject({ login: "Pallets", displayName: "Pallets", description: "Python projects", truncated: false });
     expect(org.repos).toHaveLength(101);
-    expect(org.repos.at(-1)).toEqual({ name: "werkzeug", description: "WSGI", sizeKb: 9000, fork: true, archived: true });
+    expect(org.repos.at(-1)).toEqual({ name: "werkzeug", description: "WSGI", sizeKb: 9000, fork: true, archived: true, private: false });
   });
 
   it("keeps the organization's profile: a website (given a scheme when GitHub has none), location and avatar", async () => {
@@ -437,6 +644,32 @@ describe("fetchGithubOrg (#308)", () => {
     answer(200, []);
     await fetchGithubOrg("acme");
     for (const [, init] of fetchMock.mock.calls) expect(init.headers).toMatchObject({ Authorization: "Bearer github_pat_test" });
+  });
+
+  describe("with the person's own token (#319)", () => {
+    beforeEach(() => vi.stubEnv("FORGEHUB_GITHUB_TOKEN", "github_pat_server"));
+
+    it("lists every repository, sending only that token, and offers the private ones it can pull", async () => {
+      answer(200, { login: "acme" });
+      answer(200, [
+        repo("open"),
+        repo("ours", { private: true, permissions: { pull: true } }),
+        repo("theirs", { private: true, permissions: { pull: false } }),
+        repo("unsaid", { private: true }),
+      ]);
+      const org = await fetchGithubOrg("acme", PERSON);
+      expect(urls()[1]).toBe("https://api.github.com/orgs/acme/repos?type=all&sort=full_name&per_page=100&page=1");
+      for (const [, init] of fetchMock.mock.calls) expect(init.headers.Authorization).toBe(`Bearer ${PERSON}`);
+      expect(org.repos.map((r) => [r.name, r.private])).toEqual([["open", false], ["ours", true]]);
+    });
+
+    it("without it: public repositories only, a private one never offered even when the server's token can pull it", async () => {
+      answer(200, { login: "acme" });
+      answer(200, [repo("open"), repo("ours", { private: true, permissions: { pull: true } })]);
+      const org = await fetchGithubOrg("acme");
+      expect(urls()[1]).toContain("type=public");
+      expect(org.repos.map((r) => [r.name, r.private])).toEqual([["open", false]]);
+    });
   });
 
   it("refuses an answer that isn't an organization or a list", async () => {

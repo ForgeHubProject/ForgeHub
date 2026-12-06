@@ -2,15 +2,17 @@
  * Importing a GitHub organization (#308): reading what the person typed, what
  * starts ticked, how each repository's import reads, and the picking form.
  */
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import { MemoryRouter } from "react-router-dom";
-import type { GithubOrg, OrgImportRepo } from "../api";
+import { importGithubOrg, lookupGithubOrg, retryImport, retryIssueImport, type GithubOrg, type OrgImportRepo } from "../api";
 import { defaultPicks, githubOrgLogin, importPhase, nameHere, stillGoing } from "../lib/orgImport";
 import { OrgImportForm } from "../pages/ImportOrgPage";
 
 const repo = (name: string, extra: Partial<GithubOrg["repos"][number]> = {}) =>
-  ({ name, description: null, sizeKb: 100, fork: false, archived: false, ...extra });
+  ({ name, description: null, sizeKb: 100, fork: false, archived: false, private: false, ...extra });
+/** A made-up GitHub token, to check where it goes. */
+const GH = "github_pat_11AAAAAAA0abcdefghijklmnop";
 
 describe("githubOrgLogin", () => {
   it.each([
@@ -62,10 +64,10 @@ describe("OrgImportForm", () => {
     website: "https://palletsprojects.com", location: null, avatarUrl: "https://avatars.githubusercontent.com/u/16748505?v=4",
     repos: [repo("Flask", { description: "Web framework" }), repo("click-fork", { fork: true }), repo("huge", { sizeKb: 2_000_000 }), repo("old", { archived: true })],
   };
-  const render = (o: GithubOrg = org) =>
+  const render = (o: GithubOrg = org, githubToken?: string) =>
     renderToStaticMarkup(
       <MemoryRouter>
-        <OrgImportForm token="t" org={o} owned={[]} onDone={() => {}} />
+        <OrgImportForm token="t" org={o} githubToken={githubToken} owned={[]} onDone={() => {}} />
       </MemoryRouter>,
     );
 
@@ -89,5 +91,62 @@ describe("OrgImportForm", () => {
   it("says when GitHub's list was cut short, and when there's nothing to bring", () => {
     expect(render({ ...org, truncated: true })).toContain("Only the first 1,000 repositories are listed.");
     expect(render({ ...org, repos: [] })).toContain("github.com/pallets has no public repositories.");
+    expect(render({ ...org, repos: [] }, GH)).toContain("github.com/pallets has no repositories your token can read.");
+  });
+
+  // Listed through the person's GitHub token (#319): marked, so they know it comes over private.
+  it("marks the private ones", () => {
+    const html = render({ ...org, repos: [repo("secret", { private: true }), repo("open")] }, GH);
+    expect(html.match(/>Private</g)).toHaveLength(1);
+    expect(html).not.toContain(GH);
+  });
+});
+
+// The person's GitHub token (#319) goes in a header or a JSON body, never in a URL.
+describe("the GitHub token on the wire", () => {
+  function stubFetch(body: unknown = {}) {
+    const mock = vi.fn().mockResolvedValue({ ok: true, status: 200, json: async () => body });
+    vi.stubGlobal("fetch", mock);
+    return mock;
+  }
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("looks an organization up with the token in the X-GitHub-Token header", async () => {
+    const mock = stubFetch();
+    await lookupGithubOrg("tok", "pallets", GH);
+    const [url, init] = mock.mock.calls[0]!;
+    expect(String(url)).toMatch(/\/import\/github\/orgs\/pallets$/);
+    expect(String(url)).not.toContain(GH);
+    expect(init.headers["X-GitHub-Token"]).toBe(GH);
+    expect(init.headers.Authorization).toBe("Bearer tok");
+  });
+
+  it("sends no X-GitHub-Token header without one", async () => {
+    const mock = stubFetch();
+    await lookupGithubOrg("tok", "pallets");
+    expect(mock.mock.calls[0]![1].headers).not.toHaveProperty("X-GitHub-Token");
+  });
+
+  it("imports the organization with the token in the body", async () => {
+    const mock = stubFetch({ org: "pallets", queued: [], skipped: [] });
+    await importGithubOrg("tok", "pallets", { into: { create: false, handle: "pallets" }, repos: [{ name: "secret", as: "secret" }], importIssues: true, githubToken: GH });
+    const [url, init] = mock.mock.calls[0]!;
+    expect(String(url)).not.toContain(GH);
+    expect(init.method).toBe("POST");
+    expect(JSON.parse(init.body).githubToken).toBe(GH);
+  });
+
+  it.each([
+    ["retryImport", retryImport, /\/repos\/acme\/secret\/import\/retry$/],
+    ["retryIssueImport", retryIssueImport, /\/repos\/acme\/secret\/import\/issues\/retry$/],
+  ] as const)("%s sends the token in the body, and none when it's empty", async (_, retry, path) => {
+    const mock = stubFetch({ importStatus: "importing" });
+    await retry("tok", "acme", "secret", GH);
+    await retry("tok", "acme", "secret", "");
+    const [[url, withToken], [, without]] = mock.mock.calls;
+    expect(String(url)).toMatch(path);
+    expect(String(url)).not.toContain(GH);
+    expect(JSON.parse(withToken.body)).toEqual({ githubToken: GH });
+    expect(JSON.parse(without.body)).toEqual({});
   });
 });

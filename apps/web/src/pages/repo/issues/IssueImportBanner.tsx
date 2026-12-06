@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { getIssueImport, retryIssueImport, type IssueImport } from "../../../api";
-import { Button, useToast } from "../../../ui";
+import { Button, TextInput, useToast } from "../../../ui";
 import { useRepoPermission } from "../permission";
 
 /** How often a running import is asked how far it has got. */
@@ -22,11 +22,13 @@ export function importedSoFar(i: Pick<IssueImport, "issues" | "comments"> & { pu
  * for admins when it stopped. `onProgress` runs when more issues have landed, so
  * the list can show them. Nothing shows once it's done.
  */
-export function IssueImportBanner({ token, handle, repoName, onProgress }: {
-  token: string | null; handle: string; repoName: string; onProgress: () => void;
+export function IssueImportBanner({ token, handle, repoName, isPrivate, onProgress }: {
+  /** Private: Retry asks for the person's GitHub token again, a stopped import keeps none (#319). */
+  token: string | null; handle: string; repoName: string; isPrivate: boolean; onProgress: () => void;
 }) {
   const [state, setState] = useState<IssueImport | null>(null);
   const [retrying, setRetrying] = useState(false);
+  const [githubToken, setGithubToken] = useState("");
   const { canAdmin } = useRepoPermission();
   const { toast } = useToast();
   const seen = useRef<number | null>(null);
@@ -60,7 +62,8 @@ export function IssueImportBanner({ token, handle, repoName, onProgress }: {
     if (!token) return;
     setRetrying(true);
     try {
-      await retryIssueImport(token, handle, repoName);
+      await retryIssueImport(token, handle, repoName, githubToken.trim());
+      setGithubToken("");
       setTick((t) => t + 1);
     } catch (err) {
       toast(err instanceof Error ? err.message : "Couldn't retry", { tone: "danger" });
@@ -92,7 +95,22 @@ export function IssueImportBanner({ token, handle, repoName, onProgress }: {
         )}
       </p>
       {state.error && canAdmin && token && (
-        <Button size="sm" variant="default" loading={retrying} onClick={() => void retry()}>Retry</Button>
+        <div className="flex flex-wrap items-center gap-2">
+          {isPrivate && (
+            <TextInput
+              type="password"
+              sizing="sm"
+              value={githubToken}
+              onChange={(e) => setGithubToken(e.target.value)}
+              aria-label="GitHub token"
+              placeholder="GitHub token"
+              autoComplete="new-password"
+              spellCheck={false}
+              className="sm:w-56"
+            />
+          )}
+          <Button size="sm" variant="default" loading={retrying} onClick={() => void retry()}>Retry</Button>
+        </div>
       )}
     </div>
   );

@@ -7,9 +7,11 @@ import { vi, describe, it, expect, beforeEach, afterEach } from "vitest";
 
 type Row = {
   id: string; ownerId: string; storageKey: string | null; importSource: string | null; description: string | null;
-  importStatus: string | null; importError: string | null; topics: number; createdAt: number;
+  importStatus: string | null; importError: string | null; topics: number; createdAt: number; visibility: string;
 };
 let rows: Row[] = [];
+/** The person's GitHub token per repository, sealed as stored (#319). */
+let tokens = new Map<string, string>();
 
 function matches(row: Row, where: Record<string, unknown>): boolean {
   return Object.entries(where).every(([k, v]) => {
@@ -42,6 +44,11 @@ vi.mock("../prisma.js", () => ({
         return r;
       }),
     },
+    githubImportToken: {
+      findUnique: vi.fn(async ({ where }: { where: { repoId: string } }) => (tokens.has(where.repoId) ? { token: tokens.get(where.repoId) } : null)),
+      deleteMany: vi.fn(async ({ where }: { where: { repoId: string } }) => ({ count: Number(tokens.delete(where.repoId)) })),
+      upsert: vi.fn(),
+    },
   },
 }));
 vi.mock("../github-import.js", async (orig) => ({
@@ -54,7 +61,8 @@ vi.mock("../github-issue-import.js", () => ({
 }));
 
 import type { FastifyInstance } from "fastify";
-import { fetchGithubRepo, ImportError, runGithubImport } from "../github-import.js";
+import { fetchGithubRepo, ImportError, runGithubImport, sealImportToken } from "../github-import.js";
+import { encryptSecret } from "../two-factor.js";
 import { startIssueImportIfAsked } from "../github-issue-import.js";
 import { hasImportsUnderWay, resumeImportQueues, runImportQueue } from "../github-import-queue.js";
 
@@ -64,16 +72,20 @@ const ADA = "user-ada";
 function queued(id: string, at: number, extra: Partial<Row> = {}): Row {
   return {
     id, ownerId: ADA, storageKey: `acme/${id}.git`, importSource: `pallets/${id}`, description: null,
-    importStatus: "queued", importError: null, topics: 0, createdAt: at, ...extra,
+    importStatus: "queued", importError: null, topics: 0, createdAt: at, visibility: "PUBLIC", ...extra,
   };
 }
-const source = (name: string) => ({ owner: "pallets", name, description: `About ${name}`, topics: ["web"], defaultBranch: "main", archived: false });
+const source = (name: string, isPrivate = false) => ({
+  owner: "pallets", name, description: `About ${name}`, topics: ["web"], defaultBranch: "main", archived: false, private: isPrivate,
+});
+const PERSON = "github_pat_person_0123456789";
 const status = () => Object.fromEntries(rows.map((r) => [r.id, r.importStatus]));
 
 describe("the import queue (#308)", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     rows = [];
+    tokens = new Map();
     vi.mocked(fetchGithubRepo).mockImplementation(async (_owner, name) => source(name));
     // The job clears the state when the fetch went well, as the real one does.
     vi.mocked(runGithubImport).mockImplementation(async (_app, repo) => {
@@ -103,7 +115,7 @@ describe("the import queue (#308)", () => {
   it("asks GitHub about each one when its turn comes, and takes its description and topics then", async () => {
     rows = [queued("a", 1), queued("b", 2, { description: "Ours", topics: 2 })];
     await runImportQueue(app, ADA);
-    expect(fetchGithubRepo).toHaveBeenNthCalledWith(1, "pallets", "a");
+    expect(fetchGithubRepo).toHaveBeenNthCalledWith(1, "pallets", "a", null);
     expect(rows[0]).toMatchObject({ description: "About a", topics: 1 });
     // Never over what the person set.
     expect(rows[1]).toMatchObject({ description: "Ours", topics: 2 });
@@ -184,6 +196,71 @@ describe("the import queue (#308)", () => {
     expect(await hasImportsUnderWay(ADA)).toBe(true);
     rows = [queued("a", 1, { importStatus: "importing" })];
     expect(await hasImportsUnderWay(ADA)).toBe(true);
+  });
+
+  describe("with the person's own token (#319)", () => {
+    it("reads the one stored for each repository and hands it to GitHub's API and the fetch", async () => {
+      rows = [queued("a", 1, { visibility: "PRIVATE" }), queued("b", 2)];
+      tokens.set("a", sealImportToken(PERSON));
+      vi.mocked(fetchGithubRepo).mockImplementation(async (_o, name) => source(name, name === "a"));
+      await runImportQueue(app, ADA);
+      expect(vi.mocked(fetchGithubRepo).mock.calls).toEqual([["pallets", "a", PERSON], ["pallets", "b", null]]);
+      expect(vi.mocked(runGithubImport).mock.calls.map(([, r, , , token]) => [r.id, token])).toEqual([["a", PERSON], ["b", null]]);
+      // Kept for the issues to come: startIssueImportIfAsked decides.
+      expect(tokens.has("a")).toBe(true);
+    });
+
+    it("a source gone private since it was picked, into a repository public here: failed, its token dropped", async () => {
+      rows = [queued("a", 1)];
+      tokens.set("a", sealImportToken(PERSON));
+      vi.mocked(fetchGithubRepo).mockImplementation(async (_o, name) => source(name, true));
+      await runImportQueue(app, ADA);
+      expect(rows[0]).toMatchObject({
+        importStatus: "failed",
+        importError: "github.com/pallets/a is private on GitHub and this repository is public. Make it private, then retry with a GitHub token that can read it.",
+      });
+      expect(runGithubImport).not.toHaveBeenCalled();
+      expect(tokens.has("a")).toBe(false);
+    });
+
+    it("a private source with no token of the person's is refused, whatever the server's token can read", async () => {
+      rows = [queued("a", 1, { visibility: "PRIVATE" })];
+      vi.mocked(fetchGithubRepo).mockImplementation(async (_o, name) => source(name, true));
+      await runImportQueue(app, ADA);
+      expect(rows[0]).toMatchObject({ importStatus: "failed", importError: "github.com/pallets/a is private on GitHub. Retry with a GitHub token that can read it." });
+      expect(runGithubImport).not.toHaveBeenCalled();
+    });
+
+    it("GitHub refusing it fails the import and drops the token", async () => {
+      rows = [queued("a", 1)];
+      tokens.set("a", sealImportToken(PERSON));
+      vi.mocked(fetchGithubRepo).mockRejectedValueOnce(new ImportError(400, "GitHub refused your token. It may have expired or been revoked: give a new one."));
+      await runImportQueue(app, ADA);
+      expect(rows[0]).toMatchObject({ importStatus: "failed", importError: expect.stringMatching(/^GitHub refused your token/) });
+      expect(tokens.has("a")).toBe(false);
+    });
+
+    it("kept while the import waits for its token's hour to reset", async () => {
+      vi.useFakeTimers();
+      rows = [queued("a", 1)];
+      tokens.set("a", sealImportToken(PERSON));
+      vi.mocked(fetchGithubRepo).mockRejectedValueOnce(new ImportError(503, "Your GitHub token has used up its 5,000 requests for the hour.", new Date(Date.now() + 60_000)));
+      await runImportQueue(app, ADA);
+      expect(status()).toEqual({ a: "queued" });
+      expect(tokens.has("a")).toBe(true);
+    });
+
+    it("one that can't be read any more: failed, the person asked for it again, and GitHub never asked with the server's", async () => {
+      rows = [queued("a", 1, { visibility: "PRIVATE" })];
+      tokens.set("a", encryptSecret(Buffer.from(PERSON))); // the TOTP secrets' key
+      await runImportQueue(app, ADA);
+      expect(rows[0]).toMatchObject({
+        importStatus: "failed", importError: "The GitHub token given for this import can't be read any more. Retry and give your token again.",
+      });
+      expect(fetchGithubRepo).not.toHaveBeenCalled();
+      expect(runGithubImport).not.toHaveBeenCalled();
+      expect(tokens.has("a")).toBe(false);
+    });
   });
 
   it("at boot: every person's queue carries on", async () => {

@@ -13,6 +13,8 @@ type Props = {
   repoName: string;
   user: User;
   splat: string;
+  /** For the import banner's Retry, which then asks for a GitHub token (#319). */
+  isPrivate: boolean;
 };
 
 /**
@@ -26,7 +28,7 @@ type Props = {
  * Milestones live under the issues surface (RepoPage routes any `issues*` path
  * here), so they share the Issues tab without touching the repo shell.
  */
-export function RepoIssuesTab({ token, handle, repoName, user, splat }: Props) {
+export function RepoIssuesTab({ token, handle, repoName, user, splat, isPrivate }: Props) {
   if (/^issues\/new\/?$/.test(splat)) {
     if (isGuest(user)) return <Navigate to={signInPath()} replace />;
     return <NewIssueComposer token={token} handle={handle} repoName={repoName} user={user} />;
@@ -56,5 +58,5 @@ export function RepoIssuesTab({ token, handle, repoName, user, splat }: Props) {
     );
   }
 
-  return <IssuesListView token={token} handle={handle} repoName={repoName} />;
+  return <IssuesListView token={token} handle={handle} repoName={repoName} isPrivate={isPrivate} />;
 }

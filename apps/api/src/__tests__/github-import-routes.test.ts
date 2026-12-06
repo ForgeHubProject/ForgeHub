@@ -5,8 +5,8 @@
  */
 import { vi, describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from "vitest";
 
-vi.mock("../prisma.js", () => ({
-  prisma: {
+vi.mock("../prisma.js", () => {
+  const prisma = {
     user: { findUnique: vi.fn() },
     organization: { findUnique: vi.fn() },
     orgMembership: { findUnique: vi.fn() },
@@ -14,8 +14,13 @@ vi.mock("../prisma.js", () => ({
     repoRedirect: { findUnique: vi.fn().mockResolvedValue(null) },
     watch: { upsert: vi.fn() },
     githubIssueImport: { findUnique: vi.fn(), updateMany: vi.fn() },
-  },
-}));
+    githubImportToken: { upsert: vi.fn() },
+    // Retry's status change and the token are written in one transaction (#319).
+    $transaction: vi.fn(),
+  };
+  prisma.$transaction.mockImplementation((fn: (tx: typeof prisma) => unknown) => fn(prisma));
+  return { prisma };
+});
 vi.mock("../github-issue-import.js", () => ({
   startIssueImport: vi.fn(),
   startIssueImportIfAsked: vi.fn().mockResolvedValue(undefined),
@@ -41,6 +46,7 @@ import { createBareRepo, moveBareRepo, removeBareRepo } from "../git-storage.js"
 import { runGithubImport } from "../github-import.js";
 import { runImportQueue } from "../github-import-queue.js";
 import { startIssueImport, startIssueImportIfAsked } from "../github-issue-import.js";
+import { decryptSecret } from "../two-factor.js";
 import { authHeader, createTestServer } from "./helpers/server.js";
 
 const ADA = "user-ada";
@@ -49,6 +55,11 @@ const publicRepo = {
   full_name: "octocat/Hello-World", private: false, size: 108, description: "My first repository",
   topics: ["demo"], default_branch: "master",
 };
+// A person's own GitHub token (#319), and the server's, which must never stand in for it.
+const TOKEN = "ghp_PersonsOwnToken0123456789abcdefABCD";
+const SERVER_TOKEN = "ghp_ServerToken0123456789abcdefABCDEF";
+const privateRepo = { ...publicRepo, private: true, permissions: { pull: true } };
+const opened = (sealed: string) => decryptSecret(sealed, "forgehub github import token")?.toString("utf8");
 
 describe("GitHub import routes", () => {
   let app: FastifyInstance;
@@ -75,11 +86,25 @@ describe("GitHub import routes", () => {
       ...data, id: "repo-1", createdAt: new Date(), updatedAt: new Date(), owner: { handle: "ada" }, org: null, topics: [],
     })) as never);
   });
-  afterEach(() => vi.unstubAllGlobals());
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  });
 
-  function github(status: number, body: unknown) {
-    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify(body), { status }));
+  function github(status: number, body: unknown, headers: Record<string, string> = {}) {
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify(body), { status, headers }));
   }
+  /** The token kept for repo-1's import (#319): sealed, the same on create and update. */
+  function keptToken(): string | undefined {
+    const [{ where, create, update }] = vi.mocked(prisma.githubImportToken.upsert).mock.calls[0]! as unknown as [
+      { where: { repoId: string }; create: { repoId: string; token: string }; update: { token: string } },
+    ];
+    expect([where.repoId, create.repoId, update.token]).toEqual(["repo-1", "repo-1", create.token]);
+    expect(create.token).not.toContain(TOKEN);
+    return opened(create.token);
+  }
+  /** The Authorization header of each request made to GitHub. */
+  const authorizations = () => fetchMock.mock.calls.map(([, init]) => (init as { headers: Record<string, string> }).headers.Authorization);
   function importRepo(payload: Record<string, unknown>, token: string | null = ada) {
     return app.inject({
       method: "POST", url: "/repos", payload,
@@ -126,7 +151,9 @@ describe("GitHub import routes", () => {
       github(404, { message: "Not Found" });
       const res = await importRepo({ name: "secret", importFrom: "https://github.com/octocat/secret" });
       expect(res.statusCode).toBe(404);
-      expect(res.json().error).toMatch(/Only public repositories can be imported/);
+      expect(res.json().error).toBe(
+        "There is no public repository at github.com/octocat/secret. To import a private one, give a GitHub token that can read it.",
+      );
       expect(createBareRepo).not.toHaveBeenCalled();
       expect(prisma.repo.create).not.toHaveBeenCalled();
     });
@@ -207,6 +234,113 @@ describe("GitHub import routes", () => {
       expect(removeBareRepo).toHaveBeenCalledWith("ada/hello-world.git");
       expect(runGithubImport).not.toHaveBeenCalled();
     });
+
+    describe("with the person's GitHub token (#319)", () => {
+      beforeEach(() => {
+        vi.stubEnv("FORGEHUB_GITHUB_TOKEN", SERVER_TOKEN);
+      });
+
+      it("201: a private repository it can pull comes over private, its token sealed for the job, never the server's", async () => {
+        github(200, privateRepo);
+        const res = await importRepo({ name: "hello-world", importFrom: "octocat/Hello-World", githubToken: ` ${TOKEN} ` });
+        expect(res.statusCode).toBe(201);
+        expect(res.json()).toMatchObject({ visibility: "private", importStatus: "importing" });
+        expect(res.body).not.toContain(TOKEN);
+        expect(authorizations()).toEqual([`Bearer ${TOKEN}`]);
+        const { data } = vi.mocked(prisma.repo.create).mock.calls[0]![0] as { data: Record<string, unknown> };
+        expect(data.visibility).toBe("PRIVATE");
+        const sealed = (data.importToken as { create: { token: string } }).create.token;
+        expect(sealed).not.toContain(TOKEN);
+        expect(opened(sealed)).toBe(TOKEN);
+        // Under its own key, never the TOTP secrets' one.
+        expect(decryptSecret(sealed)).toBeNull();
+        const [, , , source, token] = vi.mocked(runGithubImport).mock.calls[0]!;
+        expect(source).toMatchObject({ private: true });
+        expect(token).toBe(TOKEN);
+      });
+
+      it("a public repository stays public, and the token still does its requests", async () => {
+        github(200, publicRepo);
+        const res = await importRepo({ name: "hello-world", importFrom: "octocat/Hello-World", githubToken: TOKEN });
+        expect(res.statusCode).toBe(201);
+        const { data } = vi.mocked(prisma.repo.create).mock.calls[0]![0] as { data: Record<string, unknown> };
+        expect(data.visibility).toBe("PUBLIC");
+        expect(opened((data.importToken as { create: { token: string } }).create.token)).toBe(TOKEN);
+        expect(authorizations()).toEqual([`Bearer ${TOKEN}`]);
+        expect(vi.mocked(runGithubImport).mock.calls[0]![4]).toBe(TOKEN);
+      });
+
+      it("queued behind another import: the token goes with the row, for the queue", async () => {
+        vi.mocked(prisma.repo.count).mockResolvedValue(1);
+        github(200, privateRepo);
+        const res = await importRepo({ name: "hello-world", importFrom: "octocat/Hello-World", githubToken: TOKEN });
+        expect(res.statusCode).toBe(201);
+        const { data } = vi.mocked(prisma.repo.create).mock.calls[0]![0] as { data: Record<string, unknown> };
+        expect(data).toMatchObject({ visibility: "PRIVATE", importStatus: "queued" });
+        expect(opened((data.importToken as { create: { token: string } }).create.token)).toBe(TOKEN);
+        expect(runGithubImport).not.toHaveBeenCalled();
+      });
+
+      it("without one: a private repository the server's token can see is refused, saying a token would do", async () => {
+        github(200, privateRepo);
+        const res = await importRepo({ name: "hello-world", importFrom: "octocat/Hello-World" });
+        expect(res.statusCode).toBe(404);
+        expect(res.json().error).toBe(
+          "There is no public repository at github.com/octocat/Hello-World. To import a private one, give a GitHub token that can read it.",
+        );
+        expect(authorizations()).toEqual([`Bearer ${SERVER_TOKEN}`]);
+        expect(prisma.repo.create).not.toHaveBeenCalled();
+      });
+
+      it("without one, a public repository: no importToken, and none for the job", async () => {
+        github(200, publicRepo);
+        await importRepo({ name: "hello-world", importFrom: "octocat/Hello-World" });
+        const { data } = vi.mocked(prisma.repo.create).mock.calls[0]![0] as { data: Record<string, unknown> };
+        expect(data).not.toHaveProperty("importToken");
+        expect(vi.mocked(runGithubImport).mock.calls[0]![4]).toBeNull();
+      });
+
+      it("404 for a private repository the token can't pull, and nothing created", async () => {
+        github(200, { ...privateRepo, permissions: { pull: false } });
+        const res = await importRepo({ name: "hello-world", importFrom: "octocat/Hello-World", githubToken: TOKEN });
+        expect(res.statusCode).toBe(404);
+        expect(res.json().error).toBe("Your GitHub token can't read a repository at github.com/octocat/Hello-World.");
+        expect(res.body).not.toContain(TOKEN);
+        expect(createBareRepo).not.toHaveBeenCalled();
+        expect(prisma.repo.create).not.toHaveBeenCalled();
+      });
+
+      it("400 when GitHub refuses the token, never naming it", async () => {
+        github(401, { message: "Bad credentials" });
+        const res = await importRepo({ name: "hello-world", importFrom: "octocat/Hello-World", githubToken: TOKEN });
+        expect(res.statusCode).toBe(400);
+        expect(res.json().error).toBe("GitHub refused your token. It may have expired or been revoked: give a new one.");
+        expect(res.body).not.toContain(TOKEN);
+        expect(prisma.repo.create).not.toHaveBeenCalled();
+      });
+
+      it("503 when the token's own requests are used up, as the person's, not the server's", async () => {
+        github(403, { message: "rate limit" }, { "x-ratelimit-remaining": "0", "x-ratelimit-limit": "5000" });
+        const res = await importRepo({ name: "hello-world", importFrom: "octocat/Hello-World", githubToken: TOKEN });
+        expect(res.statusCode).toBe(503);
+        expect(res.json().error).toMatch(/^Your GitHub token has used up its 5,000 requests for the hour\./);
+        expect(res.body).not.toContain(TOKEN);
+      });
+
+      it.each([
+        ["too short", "ghp_short"],
+        ["a character a token never has", `${TOKEN}-x`],
+        ["a header broken out of", `${TOKEN}\r\nX-Evil: 1`],
+      ])("400 for a token %s, without asking GitHub or echoing it", async (_what, githubToken) => {
+        const res = await importRepo({ name: "hello-world", importFrom: "octocat/Hello-World", githubToken });
+        expect(res.statusCode).toBe(400);
+        // Said plainly, pointing at the token rather than "Invalid body".
+        expect(res.json().error).toBe("Enter a GitHub token");
+        expect(res.body).not.toContain(TOKEN);
+        expect(fetchMock).not.toHaveBeenCalled();
+        expect(createBareRepo).not.toHaveBeenCalled();
+      });
+    });
   });
 
   describe("POST /repos/:handle/:name/import/retry", () => {
@@ -215,8 +349,8 @@ describe("GitHub import routes", () => {
       orgId: null, org: null, collaborators: [], teamAccess: [], archivedAt: null,
       importSource: "octocat/Hello-World", importStatus: "failed", importError: "The server restarted during the import.",
     };
-    const retry = (token: string | null = ada) =>
-      app.inject({ method: "POST", url: "/repos/ada/hello-world/import/retry", headers: token ? { authorization: token } : {} });
+    const retry = (token: string | null = ada, payload?: Record<string, unknown>) =>
+      app.inject({ method: "POST", url: "/repos/ada/hello-world/import/retry", payload, headers: token ? { authorization: token } : {} });
 
     beforeEach(() => {
       vi.mocked(prisma.repo.findFirst).mockResolvedValue(failed as never);
@@ -286,6 +420,99 @@ describe("GitHub import routes", () => {
       expect((await retry()).statusCode).toBe(409);
       expect(runGithubImport).not.toHaveBeenCalled();
     });
+
+    describe("with the person's GitHub token, given again (#319)", () => {
+      const privateHere = { ...failed, visibility: "PRIVATE" };
+      beforeEach(() => {
+        vi.stubEnv("FORGEHUB_GITHUB_TOKEN", SERVER_TOKEN);
+      });
+
+      it("400 for a body that isn't a token, with nothing kept or asked", async () => {
+        const res = await retry(ada, { githubToken: `${TOKEN}-x` });
+        expect(res.statusCode).toBe(400);
+        expect(res.body).not.toContain(TOKEN);
+        expect(fetchMock).not.toHaveBeenCalled();
+        expect(prisma.githubImportToken.upsert).not.toHaveBeenCalled();
+        expect(prisma.repo.updateMany).not.toHaveBeenCalled();
+      });
+
+      it("202: a private source into a private repository, the token kept once the checks pass and given to the job", async () => {
+        vi.mocked(prisma.repo.findFirst).mockResolvedValue(privateHere as never);
+        github(200, privateRepo);
+        const res = await retry(ada, { githubToken: TOKEN });
+        expect(res.statusCode).toBe(202);
+        expect(res.body).not.toContain(TOKEN);
+        expect(authorizations()).toEqual([`Bearer ${TOKEN}`]);
+        expect(keptToken()).toBe(TOKEN);
+        // Kept only after this retry won the row.
+        expect(vi.mocked(prisma.githubImportToken.upsert).mock.invocationCallOrder[0])
+          .toBeGreaterThan(vi.mocked(prisma.repo.updateMany).mock.invocationCallOrder[0]!);
+        const [, , , source, token] = vi.mocked(runGithubImport).mock.calls[0]!;
+        expect(source).toMatchObject({ private: true });
+        expect(token).toBe(TOKEN);
+      });
+
+      it.each([
+        ["can't read it", 200, { ...privateRepo, permissions: { pull: false } }, 404],
+        ["is refused", 401, { message: "Bad credentials" }, 400],
+      ])("when GitHub says the token %s: nothing kept, still failed", async (_what, status, body, code) => {
+        vi.mocked(prisma.repo.findFirst).mockResolvedValue(privateHere as never);
+        github(status, body);
+        const res = await retry(ada, { githubToken: TOKEN });
+        expect(res.statusCode).toBe(code);
+        expect(res.body).not.toContain(TOKEN);
+        expect(prisma.githubImportToken.upsert).not.toHaveBeenCalled();
+        expect(prisma.repo.updateMany).not.toHaveBeenCalled();
+        expect(runGithubImport).not.toHaveBeenCalled();
+      });
+
+      it("409 for a private source while the repository here is public: nothing kept, nothing run", async () => {
+        github(200, privateRepo);
+        const res = await retry(ada, { githubToken: TOKEN });
+        expect(res.statusCode).toBe(409);
+        expect(res.json().error).toBe(
+          "github.com/octocat/Hello-World is private on GitHub and this repository is public. Make it private, then retry with a GitHub token that can read it.",
+        );
+        expect(prisma.githubImportToken.upsert).not.toHaveBeenCalled();
+        expect(prisma.repo.updateMany).not.toHaveBeenCalled();
+        expect(runGithubImport).not.toHaveBeenCalled();
+      });
+
+      it("without one: a source gone private is refused, saying a token would do", async () => {
+        vi.mocked(prisma.repo.findFirst).mockResolvedValue(privateHere as never);
+        github(200, privateRepo);
+        const res = await retry();
+        expect(res.statusCode).toBe(404);
+        expect(res.json().error).toMatch(/To import a private one, give a GitHub token that can read it\.$/);
+        expect(authorizations()).toEqual([`Bearer ${SERVER_TOKEN}`]);
+        expect(runGithubImport).not.toHaveBeenCalled();
+      });
+
+      it("lost to another retry: 409, and no token kept", async () => {
+        vi.mocked(prisma.repo.findFirst).mockResolvedValue(privateHere as never);
+        vi.mocked(prisma.repo.count).mockImplementation((async (args: { where: { importStatus?: unknown } }) =>
+          (args.where.importStatus ? 1 : 0)) as never);
+        vi.mocked(prisma.repo.updateMany).mockResolvedValue({ count: 0 } as never);
+        expect((await retry(ada, { githubToken: TOKEN })).statusCode).toBe(409);
+        expect(prisma.githubImportToken.upsert).not.toHaveBeenCalled();
+        expect(runImportQueue).not.toHaveBeenCalled();
+      });
+
+      it("back in line behind other imports: the token is kept in the same transaction, before the queue can pick it up", async () => {
+        vi.mocked(prisma.repo.findFirst).mockResolvedValue(privateHere as never);
+        vi.mocked(prisma.repo.count).mockImplementation((async (args: { where: { importStatus?: unknown } }) =>
+          (args.where.importStatus ? 1 : 0)) as never);
+        const res = await retry(ada, { githubToken: TOKEN });
+        expect(res.statusCode).toBe(202);
+        expect(res.json()).toEqual({ importStatus: "queued" });
+        expect(keptToken()).toBe(TOKEN);
+        const keptAt = vi.mocked(prisma.githubImportToken.upsert).mock.invocationCallOrder[0]!;
+        expect(prisma.$transaction).toHaveBeenCalledTimes(1);
+        expect(keptAt).toBeGreaterThan(vi.mocked(prisma.repo.updateMany).mock.invocationCallOrder[0]!);
+        expect(keptAt).toBeLessThan(vi.mocked(runImportQueue).mock.invocationCallOrder[0]!);
+        expect(fetchMock).not.toHaveBeenCalled();
+      });
+    });
   });
 
   describe("the issue import (#289, phase 2)", () => {
@@ -319,6 +546,38 @@ describe("GitHub import routes", () => {
       expect((await retry(ada)).statusCode).toBe(202);
       expect(prisma.githubIssueImport.updateMany).toHaveBeenLastCalledWith({ where: { repoId: "repo-1", error: { not: null } }, data: { error: null } });
       expect(startIssueImport).toHaveBeenCalledWith(expect.anything(), "repo-1");
+      // No token given: none kept, the job reads GitHub as before.
+      expect(prisma.githubImportToken.upsert).not.toHaveBeenCalled();
+    });
+
+    describe("Retry with the person's GitHub token, given again (#319)", () => {
+      const retry = (payload: Record<string, unknown>) =>
+        app.inject({ method: "POST", url: "/repos/ada/hello-world/import/issues/retry", payload, headers: { authorization: ada } });
+
+      it("400 for a body that isn't a token, with nothing cleared, kept or started", async () => {
+        const res = await retry({ githubToken: "ghp_short" });
+        expect(res.statusCode).toBe(400);
+        expect(prisma.githubIssueImport.updateMany).not.toHaveBeenCalled();
+        expect(prisma.githubImportToken.upsert).not.toHaveBeenCalled();
+        expect(startIssueImport).not.toHaveBeenCalled();
+      });
+
+      it("409 with no stopped issue import: the token isn't kept", async () => {
+        vi.mocked(prisma.githubIssueImport.updateMany).mockResolvedValueOnce({ count: 0 } as never);
+        expect((await retry({ githubToken: TOKEN })).statusCode).toBe(409);
+        expect(prisma.githubImportToken.upsert).not.toHaveBeenCalled();
+      });
+
+      it("202: the token kept, sealed, before the job starts", async () => {
+        vi.mocked(prisma.githubIssueImport.updateMany).mockResolvedValueOnce({ count: 1 } as never);
+        const res = await retry({ githubToken: TOKEN });
+        expect(res.statusCode).toBe(202);
+        expect(res.body).not.toContain(TOKEN);
+        expect(keptToken()).toBe(TOKEN);
+        expect(vi.mocked(prisma.githubImportToken.upsert).mock.invocationCallOrder[0])
+          .toBeLessThan(vi.mocked(startIssueImport).mock.invocationCallOrder[0]!);
+        expect(startIssueImport).toHaveBeenCalledWith(expect.anything(), "repo-1");
+      });
     });
   });
 

@@ -1,16 +1,18 @@
 import type { FastifyInstance } from "fastify";
 import { buildStorageKey, createBareRepo, removeBareRepo } from "../git-storage.js";
-import { fetchGithubOrg, ImportError, MAX_IMPORT_KB, parseGithubOrg } from "../github-import.js";
+import { fetchGithubOrg, ImportError, MAX_IMPORT_KB, parseGithubOrg, sealImportToken } from "../github-import.js";
 import { runImportQueue } from "../github-import-queue.js";
 import { isHandleTaken } from "../owner-resolve.js";
 import { prisma } from "../prisma.js";
-import { importGithubOrgBodySchema, isGithubAvatarUrl } from "../validation.js";
+import { canRead, repoAccessInclude } from "../repo-access.js";
+import { githubTokenSchema, importGithubOrgBodySchema, isGithubAvatarUrl } from "../validation.js";
 import { ensureImplicitWatch } from "../watch-service.js";
 import { setOrgAvatar } from "./orgs.js";
 import { avatarMaxBytes, detectImageType } from "./profile.js";
 
 // Import a GitHub organization (#308): the organization, then the public
 // repositories the person picks, each through #289's import, one after another.
+// With the person's own GitHub token, its private ones too, coming over private (#319).
 
 function errorCode(e: unknown): string | undefined {
   return typeof e === "object" && e !== null && "code" in e ? String((e as { code: unknown }).code) : undefined;
@@ -46,12 +48,16 @@ export async function copyGithubAvatar(app: FastifyInstance, orgId: string, url:
 
 export async function githubOrgImportRoutes(app: FastifyInstance) {
   // GET /import/github/orgs/:login — the organization and its public repositories, to pick from.
-  // Signed in only: each look costs the server's GitHub requests.
+  // Signed in only: each look costs the server's GitHub requests. With the person's token in
+  // the X-GitHub-Token header (never the URL), it costs theirs and lists the private ones it can pull (#319).
   app.get("/import/github/orgs/:login", { preHandler: [app.authenticate] }, async (request, reply) => {
     const login = parseGithubOrg((request.params as { login: string }).login);
     if (!login) return reply.status(400).send({ error: "Enter a GitHub organization as https://github.com/name or name" });
+    const header = request.headers["x-github-token"];
+    const token = header === undefined ? null : githubTokenSchema.safeParse(header);
+    if (token && !token.success) return reply.status(400).send({ error: "Enter a GitHub token" });
     try {
-      const org = await fetchGithubOrg(login);
+      const org = await fetchGithubOrg(login, token?.data ?? null);
       return { ...org, maxSizeKb: MAX_IMPORT_KB };
     } catch (e) {
       if (e instanceof ImportError) return reply.status(e.status).send({ error: e.message });
@@ -65,8 +71,11 @@ export async function githubOrgImportRoutes(app: FastifyInstance) {
     const login = parseGithubOrg((request.params as { login: string }).login);
     if (!login) return reply.status(400).send({ error: "Enter a GitHub organization as https://github.com/name or name" });
     const parsed = importGithubOrgBodySchema.safeParse(request.body);
-    if (!parsed.success) return reply.status(400).send({ error: "Invalid body", details: parsed.error.flatten() });
-    const { into, repos, importIssues } = parsed.data;
+    if (!parsed.success) {
+      const details = parsed.error.flatten();
+      return reply.status(400).send({ error: details.fieldErrors.githubToken?.[0] ?? "Invalid body", details });
+    }
+    const { into, repos, importIssues, githubToken } = parsed.data;
     const userId = request.user.sub;
 
     const twice = (list: string[]) => [...new Set(list.filter((n, i) => list.indexOf(n) !== i))];
@@ -97,6 +106,21 @@ export async function githubOrgImportRoutes(app: FastifyInstance) {
       }
       orgId = org.id;
     }
+
+    // With the person's token, GitHub's list says which are private; a name it doesn't have can't be told apart (#319).
+    let isPrivate: Map<string, boolean> | null = null;
+    if (githubToken) {
+      try {
+        isPrivate = new Map((await fetchGithubOrg(login, githubToken)).repos.map((r) => [r.name.toLowerCase(), r.private]));
+      } catch (e) {
+        if (e instanceof ImportError) return reply.status(e.status).send({ error: e.message });
+        throw e;
+      }
+      const unknown = repos.filter((r) => !isPrivate!.has(r.name.toLowerCase())).map((r) => r.name);
+      if (unknown.length) return reply.status(400).send({ error: `github.com/${login} has no repository your token can read named ${unknown.join(", ")}` });
+    }
+    // Encrypted once; each repository keeps a copy until its own import ends or stops.
+    const sealed = githubToken ? sealImportToken(githubToken) : null;
 
     if (into.create) {
       try {
@@ -139,13 +163,15 @@ export async function githubOrgImportRoutes(app: FastifyInstance) {
         repo = await prisma.repo.create({
           data: {
             name,
-            visibility: "PUBLIC",
+            // Public like its source; private only when GitHub's list says so, through the person's token.
+            visibility: isPrivate?.get(r.name.toLowerCase()) ? "PRIVATE" : "PUBLIC",
             storageKey,
             ownerId: userId,
             orgId: orgId!,
             importSource: `${login}/${r.name}`,
             importStatus: "queued",
             ...(importIssues && { issueImport: { create: {} } }),
+            ...(sealed && { importToken: { create: { token: sealed } } }),
           },
           select: { id: true },
         });
@@ -167,6 +193,7 @@ export async function githubOrgImportRoutes(app: FastifyInstance) {
 
   // GET /orgs/:handle/imports — how the organization's imported repositories are getting on.
   // Members only, like its settings; outsiders get the same 404 as a missing organization.
+  // Only the repositories the member can read, as on the organization's page (#308).
   app.get("/orgs/:handle/imports", { preHandler: [app.authenticate] }, async (request, reply) => {
     const handle = (request.params as { handle: string }).handle.toLowerCase();
     const org = await prisma.organization.findUnique({ where: { handle }, select: { id: true } });
@@ -181,14 +208,19 @@ export async function githubOrgImportRoutes(app: FastifyInstance) {
         importStatus: true,
         importError: true,
         issueImport: { select: { stage: true, issues: true, pulls: true, comments: true, releases: true, waitUntil: true, error: true } },
+        visibility: true,
+        ownerId: true,
+        ...repoAccessInclude,
       },
     });
     const now = new Date();
     return {
       viewerRole: membership.role === "OWNER" ? "OWNER" : "MEMBER",
-      repos: repos.map((r) => ({
+      repos: repos.filter((r) => canRead(r, request.user.sub)).map((r) => ({
         name: r.name,
         source: r.importSource,
+        // A private one's Retry asks for the person's GitHub token again (#319).
+        private: r.visibility === "PRIVATE",
         status: r.importStatus ?? "done",
         error: r.importError,
         issues: r.issueImport && {

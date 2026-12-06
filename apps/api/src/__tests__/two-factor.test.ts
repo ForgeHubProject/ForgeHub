@@ -177,6 +177,17 @@ describe("TOTP (RFC 6238, SHA-1, 6 digits, 30 s)", () => {
     }
   });
 
+  it("keeps another use's secrets under their own key: neither opens the other's (#319)", () => {
+    const secret = newTotpSecret();
+    const totp = encryptSecret(secret);
+    const imported = encryptSecret(secret, "forgehub github import token");
+    expect(decryptSecret(imported, "forgehub github import token")).toEqual(secret);
+    expect(decryptSecret(imported)).toBeNull();
+    expect(decryptSecret(totp, "forgehub github import token")).toBeNull();
+    // The default is still the TOTP key: secrets stored before keep opening.
+    expect(decryptSecret(totp, "forgehub totp secret")).toEqual(secret);
+  });
+
   it("makes ten distinct recovery codes, hashed regardless of case and dashes", () => {
     const codes = newRecoveryCodes();
     expect(new Set(codes).size).toBe(10);

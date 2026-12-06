@@ -5,11 +5,13 @@ import { bareRepoPathFromKey } from "./git-storage.js";
 import { branchExists, setDefaultBranch } from "./git-utils.js";
 import { runPostReceiveEffects } from "./git-push-shared.js";
 import { prisma } from "./prisma.js";
+import { decryptSecret, encryptSecret } from "./two-factor.js";
 import { handleSchema, isGithubAvatarUrl, isWebAddress, topicSchema } from "./validation.js";
 
 const execFile = promisify(execFileCb);
 
-// Import a public GitHub repository (#289), phase 1: branches, tags, default branch, description, topics.
+// Import a GitHub repository (#289), phase 1: branches, tags, default branch, description, topics.
+// A public one with the server's own token, if any; a private one only with the person's (#319).
 
 /** Checked against GitHub's `size` (KB) before downloading: GitHub asks repositories to stay under 1 GB (#289). */
 export const MAX_IMPORT_KB = 1024 * 1024;
@@ -47,12 +49,14 @@ export type GithubRepo = {
   defaultBranch: string | null;
   /** Archived on GitHub: it comes over archived, once its import is in. */
   archived: boolean;
+  /** Private on GitHub: only ever read with the person's own token, and private here too (#319). */
+  private: boolean;
 };
 
 /**
  * The server's optional GitHub token. GitHub's API allows 60 requests an hour per server address
- * without one, 5,000 with one; each import or retry asks once. Only that request carries it:
- * the git fetch never does, and a private repository is refused either way.
+ * without one, 5,000 with one; each import or retry asks once. Only API requests carry it, the
+ * git fetch never does, and never once a person gave their own token for an import (#319).
  */
 export function githubToken(): string | null {
   return process.env["FORGEHUB_GITHUB_TOKEN"]?.trim() || null;
@@ -67,21 +71,35 @@ function tryAgain(reset: string | null): string {
 }
 
 /**
- * One request to GitHub's API as this server, with its token when it has one; throws
- * {@link ImportError} for anything but an answer to read (#289, #308).
+ * A GET to GitHub's API with `token`, if any. A redirect is followed only while it stays on
+ * api.github.com (a renamed repository answers with one): the token is never carried elsewhere (#319).
  */
-async function githubApi(path: string, notFound: ImportError): Promise<unknown> {
-  const token = githubToken();
+export async function githubFetch(path: string, token: string | null, timeoutMs: number): Promise<Response> {
+  const headers = {
+    Accept: "application/vnd.github+json",
+    "User-Agent": "ForgeHub",
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+  };
+  const signal = AbortSignal.timeout(timeoutMs);
+  let at = new URL(`https://api.github.com${path}`);
+  for (let hops = 0; ; hops++) {
+    const res = await fetch(at, { headers, redirect: "manual", signal });
+    const location = res.status >= 300 && res.status < 400 ? res.headers.get("location") : null;
+    if (!location) return res;
+    at = new URL(location, at);
+    if (at.origin !== "https://api.github.com" || hops >= 3) throw new Error("GitHub redirected elsewhere");
+  }
+}
+
+/**
+ * One request to GitHub's API: with the person's token when they gave one (#319), else as this
+ * server, with its token when it has one. Throws {@link ImportError} for anything but an answer to read.
+ */
+async function githubApi(path: string, notFound: ImportError, own: string | null = null): Promise<unknown> {
+  const token = own ?? githubToken();
   let res: Response;
   try {
-    res = await fetch(`https://api.github.com${path}`, {
-      headers: {
-        Accept: "application/vnd.github+json",
-        "User-Agent": "ForgeHub",
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      },
-      signal: AbortSignal.timeout(15_000),
-    });
+    res = await githubFetch(path, token, 15_000);
   } catch {
     throw new ImportError(502, "Could not reach GitHub. Try again later.");
   }
@@ -89,16 +107,21 @@ async function githubApi(path: string, notFound: ImportError): Promise<unknown> 
   if (res.status === 404) throw notFound;
   if (!res.ok) {
     if ((res.status === 403 || res.status === 429) && res.headers.get("x-ratelimit-remaining") === "0") {
-      const limit = Number(res.headers.get("x-ratelimit-limit")) || (token ? 5000 : 60);
+      const limit = (Number(res.headers.get("x-ratelimit-limit")) || (token ? 5000 : 60)).toLocaleString("en-US");
       const reset = res.headers.get("x-ratelimit-reset");
       const resetAt = Number.isFinite(Number(reset)) && reset ? new Date(Number(reset) * 1000) : new Date(Date.now() + 60 * 60_000);
       throw new ImportError(
         503,
-        `This server has used up its ${limit.toLocaleString("en-US")} GitHub requests for the hour. ${tryAgain(reset)}`,
+        own
+          ? `Your GitHub token has used up its ${limit} requests for the hour. ${tryAgain(reset)}`
+          : `This server has used up its ${limit} GitHub requests for the hour. ${tryAgain(reset)}`,
         resetAt,
       );
     }
     // A revoked or expired token fails every import, public repositories included.
+    if (res.status === 401 && own) {
+      throw new ImportError(400, "GitHub refused your token. It may have expired or been revoked: give a new one.");
+    }
     if (res.status === 401 && token) {
       throw new ImportError(502, "GitHub refused this server's token. Ask the server's administrator to replace it.");
     }
@@ -107,16 +130,21 @@ async function githubApi(path: string, notFound: ImportError): Promise<unknown> 
   return res.json().catch(() => null);
 }
 
-/** A public repository's metadata; throws {@link ImportError} for what can't be imported (#289). */
-export async function fetchGithubRepo(owner: string, name: string): Promise<GithubRepo> {
+/**
+ * A repository's metadata; throws {@link ImportError} for what can't be imported (#289). A private
+ * one only with the person's own token, which must be able to pull it (#319).
+ */
+export async function fetchGithubRepo(owner: string, name: string, token: string | null = null): Promise<GithubRepo> {
   const where = `github.com/${owner}/${name}`;
-  const notPublic = new ImportError(404, `There is no public repository at ${where}. Only public repositories can be imported.`);
-  const body = (await githubApi(`/repos/${owner}/${name}`, notPublic)) as {
+  const notPublic = token
+    ? new ImportError(404, `Your GitHub token can't read a repository at ${where}.`)
+    : new ImportError(404, `There is no public repository at ${where}. To import a private one, give a GitHub token that can read it.`);
+  const body = (await githubApi(`/repos/${owner}/${name}`, notPublic, token)) as {
     full_name?: unknown; private?: unknown; size?: unknown; description?: unknown; topics?: unknown; default_branch?: unknown;
-    archived?: unknown;
+    archived?: unknown; permissions?: { pull?: unknown } | null;
   } | null;
-  // With a token, a private repository its owner can see answers 200: refused the same way.
-  if (body?.private !== false) throw notPublic;
+  // A private repository the server's token can see answers 200 too: refused unless the person's token may pull it.
+  if (body?.private !== false && !(token && body?.private === true && body.permissions?.pull === true)) throw notPublic;
   const canonical = parseGithubRepo(String(body.full_name ?? ""));
   if (!canonical || typeof body.size !== "number") throw new ImportError(502, "GitHub sent an unexpected answer. Try again later.");
   if (body.size > MAX_IMPORT_KB) {
@@ -131,7 +159,58 @@ export async function fetchGithubRepo(owner: string, name: string): Promise<Gith
       .slice(0, 20),
     defaultBranch: typeof body.default_branch === "string" ? body.default_branch : null,
     archived: body.archived === true,
+    private: body.private === true,
   };
+}
+
+/**
+ * A private source comes over only with the person's own token, into a repository that is
+ * private here; anything else stops the import (#319). Null when it may go on.
+ */
+export function privateRefusal(source: { owner: string; name: string; private: boolean }, token: string | null, visibility: string): ImportError | null {
+  if (!source.private || (token && visibility === "PRIVATE")) return null;
+  const where = `github.com/${source.owner}/${source.name}`;
+  return new ImportError(
+    409,
+    visibility === "PRIVATE"
+      ? `${where} is private on GitHub. Retry with a GitHub token that can read it.`
+      : `${where} is private on GitHub and this repository is public. Make it private, then retry with a GitHub token that can read it.`,
+  );
+}
+
+/** HKDF info for the key a person's GitHub token is stored under: its own, never the TOTP one (#319). */
+const TOKEN_KEY = "forgehub github import token";
+
+/** A person's GitHub token, as stored for their import: AES-256-GCM. */
+export function sealImportToken(token: string): string {
+  return encryptSecret(Buffer.from(token, "utf8"), TOKEN_KEY);
+}
+
+/** Keep the token a person gave for a repository's import while it runs (#319); `db` may be a transaction. */
+export async function keepImportToken(
+  repoId: string, token: string, db: Pick<typeof prisma, "githubImportToken"> = prisma,
+): Promise<void> {
+  const sealed = sealImportToken(token);
+  await db.githubImportToken.upsert({ where: { repoId }, create: { repoId, token: sealed }, update: { token: sealed } });
+}
+
+/**
+ * The token a person gave for a repository's import, or null when none was given (the server's
+ * own then, for a public repository only). One that can't be read any more (JWT_SECRET changed)
+ * is deleted and stops the import with {@link ImportError}: never the server's token instead (#319).
+ */
+export async function importTokenFor(repoId: string): Promise<string | null> {
+  const row = await prisma.githubImportToken.findUnique({ where: { repoId }, select: { token: true } });
+  if (!row) return null;
+  const token = decryptSecret(row.token, TOKEN_KEY)?.toString("utf8");
+  if (token) return token;
+  await dropImportToken(repoId);
+  throw new ImportError(409, "The GitHub token given for this import can't be read any more. Retry and give your token again.");
+}
+
+/** The import ended, or stopped for a person to retry: its token goes. Never throws (#319). */
+export async function dropImportToken(repoId: string): Promise<void> {
+  await prisma.githubImportToken.deleteMany({ where: { repoId } }).catch(() => {});
 }
 
 /** An organization's repositories are listed up to this many pages of 100 (#308). */
@@ -143,8 +222,8 @@ export function parseGithubOrg(input: string): string | null {
   return m && handleSchema.safeParse(m[1]).success ? m[1]! : null;
 }
 
-/** A repository in an organization's list, as the person picks which to bring (#308). */
-export type GithubOrgRepo = { name: string; description: string | null; sizeKb: number; fork: boolean; archived: boolean };
+/** A repository in an organization's list, as the person picks which to bring (#308). Private ones only with the person's token (#319). */
+export type GithubOrgRepo = { name: string; description: string | null; sizeKb: number; fork: boolean; archived: boolean; private: boolean };
 
 /** What an organization import takes from GitHub's API (#308). */
 export type GithubOrg = {
@@ -164,29 +243,33 @@ const unexpected = () => new ImportError(502, "GitHub sent an unexpected answer.
 const text = (v: unknown, max: number) => (typeof v === "string" ? v.trim().slice(0, max) || null : null);
 
 /**
- * A GitHub organization and its public repositories (#308): one request for the
- * organization and one per 100 repositories. Throws {@link ImportError}.
+ * A GitHub organization and its public repositories (#308), and with the person's token the
+ * private ones it can pull too (#319): one request for the organization and one per 100
+ * repositories. Throws {@link ImportError}.
  */
-export async function fetchGithubOrg(login: string): Promise<GithubOrg> {
+export async function fetchGithubOrg(login: string, token: string | null = null): Promise<GithubOrg> {
   const notFound = new ImportError(404, `There is no GitHub organization named ${login}.`);
-  const org = (await githubApi(`/orgs/${login}`, notFound)) as {
+  const org = (await githubApi(`/orgs/${login}`, notFound, token)) as {
     login?: unknown; name?: unknown; description?: unknown; blog?: unknown; location?: unknown; avatar_url?: unknown;
   } | null;
   if (typeof org?.login !== "string" || !handleSchema.safeParse(org.login).success) throw unexpected();
   const repos: GithubOrgRepo[] = [];
   let truncated = false;
   for (let page = 1; ; page++) {
-    const list = await githubApi(`/orgs/${org.login}/repos?type=public&sort=full_name&per_page=100&page=${page}`, notFound);
+    const list = await githubApi(`/orgs/${org.login}/repos?type=${token ? "all" : "public"}&sort=full_name&per_page=100&page=${page}`, notFound, token);
     if (!Array.isArray(list)) throw unexpected();
     for (const r of list as Array<Record<string, unknown> | null>) {
-      // With a token, an organization's private repositories can be listed too: never offered.
-      if (r?.private !== false || typeof r.name !== "string" || !REPO_NAME.test(r.name) || typeof r.size !== "number") continue;
+      // A private repository the server's token sees is never offered; one the person's token can pull is.
+      const pull = (r?.permissions as { pull?: unknown } | null | undefined)?.pull === true;
+      if (typeof r?.private !== "boolean" || (r.private && !(token && pull))) continue;
+      if (typeof r.name !== "string" || !REPO_NAME.test(r.name) || typeof r.size !== "number") continue;
       repos.push({
         name: r.name,
         description: text(r.description, 2000),
         sizeKb: r.size,
         fork: r.fork === true,
         archived: r.archived === true,
+        private: r.private,
       });
     }
     if (list.length < 100) break;
@@ -222,14 +305,19 @@ function withoutGithubToken(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return rest;
 }
 
-/** A fetch from a public GitHub repository: no credentials offered, no redirects, https only, never interactive. */
-async function fetchRefs(storageKey: string, source: { owner: string; name: string }, flags: string[], refspecs: string[]): Promise<void> {
+/**
+ * A fetch from GitHub: no redirects, https only, never interactive. No credentials but the
+ * person's own token, when they gave one (#319).
+ */
+async function fetchRefs(
+  storageKey: string, source: { owner: string; name: string }, flags: string[], refspecs: string[], token: string | null,
+): Promise<void> {
   const dir = bareRepoPathFromKey(storageKey);
   await execFile(
     "git",
     [
       "--git-dir", dir,
-      // A public repository needs no credentials, so none of the server's are offered.
+      // None of the server's credentials are ever offered.
       "-c", "credential.helper=",
       "-c", "http.followRedirects=false",
       "fetch", ...flags, "--no-tags", "--quiet", "--",
@@ -239,14 +327,24 @@ async function fetchRefs(storageKey: string, source: { owner: string; name: stri
     {
       cwd: dir,
       timeout: FETCH_TIMEOUT_MS,
-      env: { ...withoutGithubToken(process.env), GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "", SSH_ASKPASS: "", GIT_ALLOW_PROTOCOL: "https" },
+      env: {
+        ...withoutGithubToken(process.env), GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "", SSH_ASKPASS: "", GIT_ALLOW_PROTOCOL: "https",
+        // The person's token reaches git through its environment, as a header for github.com only:
+        // never on its command line (other processes read that), in the URL, .git/config or its
+        // messages (#319). The count is set, so an inherited GIT_CONFIG_COUNT can't shift the keys.
+        ...(token && {
+          GIT_CONFIG_COUNT: "1",
+          GIT_CONFIG_KEY_0: "http.https://github.com/.extraHeader",
+          GIT_CONFIG_VALUE_0: `Authorization: Basic ${Buffer.from(`x-access-token:${token}`).toString("base64")}`,
+        }),
+      },
     },
   );
 }
 
 /** Branches and tags only, atomic and never forced: all refs land or none, and none already there moves (#289). */
-async function fetchFromGithub(storageKey: string, source: { owner: string; name: string }): Promise<void> {
-  await fetchRefs(storageKey, source, ["--atomic"], ["refs/heads/*:refs/heads/*", "refs/tags/*:refs/tags/*"]);
+async function fetchFromGithub(storageKey: string, source: { owner: string; name: string }, token: string | null): Promise<void> {
+  await fetchRefs(storageKey, source, ["--atomic"], ["refs/heads/*:refs/heads/*", "refs/tags/*:refs/tags/*"], token);
 }
 
 /**
@@ -255,32 +353,38 @@ async function fetchFromGithub(storageKey: string, source: { owner: string; name
  * Forced, since a pull request's head moves when it's pushed to; ForgeHub keeps none of
  * its own refs there.
  */
-export async function fetchPullHeads(storageKey: string, source: { owner: string; name: string }): Promise<void> {
-  await fetchRefs(storageKey, source, [], ["+refs/pull/*/head:refs/pull/*/head"]);
+export async function fetchPullHeads(storageKey: string, source: { owner: string; name: string }, token: string | null = null): Promise<void> {
+  await fetchRefs(storageKey, source, [], ["+refs/pull/*/head:refs/pull/*/head"], token);
 }
 
-/** The background job; never throws, a failure is recorded for the repository's page to offer Retry (#289). */
+/**
+ * The background job, with the person's token when they gave one (#319); never throws, a
+ * failure is recorded for the repository's page to offer Retry (#289), and drops the token.
+ */
 export async function runGithubImport(
   app: FastifyInstance,
   repo: { id: string; storageKey: string },
   actorId: string,
   source: GithubRepo,
+  token: string | null = null,
 ): Promise<void> {
   const from = `github.com/${source.owner}/${source.name}`;
   try {
-    await fetchFromGithub(repo.storageKey, source);
+    await fetchFromGithub(repo.storageKey, source, token);
     if (source.defaultBranch && (await branchExists(repo.storageKey, source.defaultBranch))) {
       await setDefaultBranch(repo.storageKey, source.defaultBranch);
     }
   } catch (err) {
     app.log.error({ err }, `importing ${from} failed`);
     // git's own message names server paths, so the person gets a plain one.
-    const importError = (err as { killed?: boolean }).killed
+    const importError = ((err as { killed?: boolean }).killed
       ? `Fetching ${from} took longer than 30 minutes.`
-      : `Could not fetch ${from}. It may have been deleted, made private, or changed during the import.`;
+      : `Could not fetch ${from}. It may have been deleted, made private, or changed during the import.`)
+      + (token ? " Retry and give your GitHub token again." : "");
     await prisma.repo
       .update({ where: { id: repo.id }, data: { importStatus: "failed", importError } })
       .catch(() => {}); // deleted meanwhile
+    await dropImportToken(repo.id);
     return;
   }
   try {
@@ -298,11 +402,26 @@ export async function runGithubImport(
   }
 }
 
-/** A restart ends any running fetch: mark its import failed so it can be retried, as ci/boot.ts does for runs (#289). */
+/**
+ * A restart ends any running fetch: mark its import failed so it can be retried, as ci/boot.ts
+ * does for runs (#289). Then drop the token of every import that ended or stopped, those included,
+ * and any a crash left behind between the two writes (#319).
+ */
 export async function failInterruptedImports(): Promise<number> {
   const { count } = await prisma.repo.updateMany({
     where: { importStatus: "importing" },
     data: { importStatus: "failed", importError: "The server restarted during the import." },
+  });
+  await prisma.githubImportToken.deleteMany({
+    where: {
+      repo: {
+        OR: [
+          { importStatus: "failed" },
+          { importStatus: null, issueImport: { is: null } },
+          { importStatus: null, issueImport: { OR: [{ stage: "done" }, { error: { not: null } }] } },
+        ],
+      },
+    },
   });
   return count;
 }
