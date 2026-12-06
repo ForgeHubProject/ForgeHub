@@ -3013,14 +3013,17 @@ export async function deleteSSHKey(token: string, id: string): Promise<void> {
 
 export type GithubLink = { githubId: number; login: string; linkedAt: string };
 
-/** Whether linking is turned on for this server, and the account linked (if any). */
-export async function getGithubLink(token: string): Promise<{ enabled: boolean; link: GithubLink | null }> {
+/**
+ * Whether linking is turned on for this server, the account linked (if any), and how
+ * many items imported from GitHub under it can be claimed (#324).
+ */
+export async function getGithubLink(token: string): Promise<{ enabled: boolean; link: GithubLink | null; claimable: number }> {
   return req("/user/github", { token });
 }
 
 /** Step 1: the GitHub sign-in URL to send the browser to. */
-export async function startGithubLink(token: string, redirectUri: string): Promise<{ url: string }> {
-  return req("/user/github/start", { method: "POST", token, body: JSON.stringify({ redirectUri }) });
+export async function startGithubLink(token: string): Promise<{ url: string }> {
+  return req("/user/github/start", { method: "POST", token });
 }
 
 /** Step 3: GitHub sent the browser back with a code; the server checks it and saves the link. */
@@ -3030,6 +3033,11 @@ export async function finishGithubLink(token: string, code: string, state: strin
 
 export async function unlinkGithub(token: string): Promise<void> {
   return req("/user/github", { method: "DELETE", token });
+}
+
+/** Take over everything imported from GitHub under the linked account (#324). */
+export async function claimGithubWork(token: string): Promise<{ claimed: number }> {
+  return req("/user/github/claim", { method: "POST", token });
 }
 
 export async function listDeployKeys(token: string, handle: string, repoName: string): Promise<{ keys: DeployKey[] }> {
@@ -3077,6 +3085,8 @@ export type ServerInfo = {
   sshFingerprints?: { type: string | null; fingerprint: string }[];
   /** Sign-up policy (FORGEHUB_REGISTRATION). "closed" means POST /auth/register is rejected. */
   registration: "open" | "closed";
+  /** Whether "Link GitHub account" is turned on (#320). Absent from older servers. */
+  githubLink?: boolean;
   /** The image's release tag and commit; nulls outside an image. Absent from older servers. */
   build?: { version: string | null; revision: string | null };
 };

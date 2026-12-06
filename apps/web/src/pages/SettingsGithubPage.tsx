@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
-import { finishGithubLink, getGithubLink, startGithubLink, unlinkGithub, type GithubLink } from "../api";
+import { claimGithubWork, finishGithubLink, getGithubLink, startGithubLink, unlinkGithub, type GithubLink } from "../api";
 import { SettingsLayout } from "../components/SettingsLayout";
 import type { User } from "../types";
 import { Button, ConfirmDialog, PageHeading, RelativeTime, Skeleton, useToast } from "../ui";
@@ -30,6 +30,8 @@ export function SettingsGithubPage({ token, user, onLogout }: Props) {
   const [params, setParams] = useSearchParams();
   const [enabled, setEnabled] = useState(false);
   const [link, setLink] = useState<GithubLink | null>(null);
+  const [claimable, setClaimable] = useState(0);
+  const [failed, setFailed] = useState(false);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [confirmUnlink, setConfirmUnlink] = useState(false);
@@ -38,8 +40,8 @@ export function SettingsGithubPage({ token, user, onLogout }: Props) {
 
   function load() {
     getGithubLink(token)
-      .then((d) => { setEnabled(d.enabled); setLink(d.link); })
-      .catch(() => {})
+      .then((d) => { setEnabled(d.enabled); setLink(d.link); setClaimable(d.claimable); setFailed(false); })
+      .catch(() => setFailed(true))
       .finally(() => setLoading(false));
   }
 
@@ -72,7 +74,7 @@ export function SettingsGithubPage({ token, user, onLogout }: Props) {
   async function handleLink() {
     setBusy(true);
     try {
-      const { url } = await startGithubLink(token, `${window.location.origin}/settings/github`);
+      const { url } = await startGithubLink(token);
       window.location.assign(url);
     } catch (err) {
       toast(err instanceof Error ? err.message : "Couldn't start linking", { tone: "danger" });
@@ -85,12 +87,27 @@ export function SettingsGithubPage({ token, user, onLogout }: Props) {
     try {
       await unlinkGithub(token);
       setLink(null);
+      setClaimable(0);
       toast("GitHub account unlinked", { tone: "success" });
     } catch (err) {
       toast(err instanceof Error ? err.message : "Couldn't unlink", { tone: "danger" });
     } finally {
       setBusy(false);
       setConfirmUnlink(false);
+    }
+  }
+
+  async function handleClaim() {
+    setBusy(true);
+    try {
+      const { claimed } = await claimGithubWork(token);
+      setClaimable(0);
+      toast(`Claimed ${claimed} ${claimed === 1 ? "item" : "items"} imported from GitHub`, { tone: "success" });
+      load();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : "Couldn't claim your imported work", { tone: "danger" });
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -108,6 +125,10 @@ export function SettingsGithubPage({ token, user, onLogout }: Props) {
           <div className="bg-fh-surface border border-fh-border rounded-md px-4 py-4 space-y-2">
             <Skeleton className="h-4 w-40" />
             <Skeleton className="h-3 w-72" />
+          </div>
+        ) : failed ? (
+          <div role="alert" className="rounded-md border border-fh-border bg-fh-surface px-4 py-3 text-fh-sm text-fh-fg-muted">
+            Couldn't load your GitHub account. Reload the page to try again.
           </div>
         ) : link ? (
           <div className="bg-fh-surface border border-fh-border rounded-md flex items-start justify-between gap-4 px-4 py-4">
@@ -130,6 +151,16 @@ export function SettingsGithubPage({ token, user, onLogout }: Props) {
             Linking a GitHub account isn't turned on for this server. Set{" "}
             <code className="font-mono">FORGEHUB_GITHUB_CLIENT_ID</code> and{" "}
             <code className="font-mono">FORGEHUB_GITHUB_CLIENT_SECRET</code> to turn it on.
+          </div>
+        )}
+
+        {!loading && !failed && link && claimable > 0 && (
+          <div className="mt-4 bg-fh-surface border border-fh-border rounded-md flex items-center justify-between gap-4 px-4 py-4">
+            <p className="text-fh-sm text-fh-fg">
+              {claimable} {claimable === 1 ? "item" : "items"} imported from GitHub {claimable === 1 ? "was" : "were"} written
+              by <span className="font-semibold">@{link.login}</span>. Claim them to show them as yours.
+            </p>
+            <Button variant="primary" size="sm" onClick={() => void handleClaim()} loading={busy}>Claim</Button>
           </div>
         )}
       </div>

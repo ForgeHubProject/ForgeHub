@@ -8,6 +8,12 @@ import { prisma } from "./prisma.js";
 export const GHOST_HANDLE = "ghost";
 const GHOST_EMAIL = "ghost@users.forgehub.invalid";
 
+/** The ghost account if it exists, never creating it; null when a real person holds the name. */
+export async function findGhost(): Promise<{ id: string } | null> {
+  const existing = await prisma.user.findUnique({ where: { handle: GHOST_HANDLE }, select: { id: true, email: true } });
+  return existing?.email === GHOST_EMAIL ? { id: existing.id } : null;
+}
+
 /** The ghost account, created on first use; null when a real person holds the name. */
 export async function ghostUser(): Promise<{ id: string } | null> {
   const existing = await prisma.user.findUnique({ where: { handle: GHOST_HANDLE }, select: { id: true, email: true } });
