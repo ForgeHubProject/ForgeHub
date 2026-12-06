@@ -360,6 +360,25 @@ Auth on Git endpoints accepts `Authorization: Bearer <jwt>`, `Authorization: Bas
 
 **Run self-hosted instances behind HTTPS.** Git credential helpers (and most OS/browser credential managers) key lookups on `protocol` + `host` and generally won't offer to fill or prompt for a plain `http://` remote the way they do for `https://`. Plain HTTP will work for git operations themselves, but credential-manager integration (`forge login`, `git credential fill`) degrades — put a TLS-terminating proxy in front of any instance where that matters.
 
+### Git LFS (issue #305)
+
+Repositories can keep large files (models, PSDs, audio) in [Git LFS](https://git-lfs.com). `git lfs` finds the server beside the remote, at `/git/:handle/:repo.git/info/lfs`, with no configuration, and signs in the same way as git over HTTPS.
+
+| Endpoint | Description |
+|----------|-------------|
+| `POST /git/:handle/:repo/info/lfs/objects/batch` | Which objects to upload or download, with a link for each |
+| `PUT /git/:handle/:repo/info/lfs/objects/:oid` | Upload one object through its link |
+| `GET /git/:handle/:repo/info/lfs/objects/:oid` | Download one object through its link (resumable with `Range`) |
+| `POST /git/:handle/:repo/info/lfs/verify` | Confirm an upload arrived |
+
+- **Access** is a clone's for downloads and a push's for uploads: public repositories download without signing in, and an upload needs write access (and `repo:write` on a token).
+- **Links.** Each object in a batch answer travels on its own signed link: one repository, one object, one direction, for an hour. A slow upload of a large file can outlive the session that started it.
+- **Storage.** Objects are stored once per server, by content, at `<GIT_STORAGE_ROOT>-lfs/<oid[0:2]>/<oid[2:4]>/<oid>`, after their SHA-256 and size are checked. A repository can download only the objects it links: an upload is asked for again even when the server already holds the bytes for another repository, so knowing a file's hash is never enough to read it.
+- **Settings.** `FORGEHUB_LFS` (`on` by default, or `off`) and `FORGEHUB_LFS_MAX_OBJECT_BYTES` (2 GiB by default, as on GitHub's free plan); see `.env.example`.
+- **Behind a proxy**, the `/git/` location needs what the bundled nginx files give it: no request size limit (`client_max_body_size 0`), no request or response buffering, and the client's `Host` passed through (object links are built from `PUBLIC_URL`, or from the address the request came in on).
+
+Not yet: git-lfs over SSH remotes (`git-lfs-authenticate`), reading LFS files on the web (file views and format diffs still see the pointer), forks sharing their parent's objects, storage caps, and file locking. Each is a later step of #305.
+
 ### Git over SSH (issue #116)
 
 ForgeHub also serves git over SSH — `git clone ssh://git@<host>:<port>/owner/repo.git` — authenticated by public key. It is an in-process [`ssh2`](https://github.com/mscdex/ssh2) server (not system `sshd`), so there is no OS user or `authorized_keys` file to manage: a presented key's `SHA256` fingerprint is matched against registered keys, the actor is resolved, and the transport shells out to `git-upload-pack` / `git-receive-pack` on the bare repo.

@@ -2,8 +2,9 @@ import { promisify } from "node:util";
 import { execFile as execFileCb } from "node:child_process";
 import { access, mkdir, open, readFile, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import { createReadStream, createWriteStream, existsSync, type ReadStream } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
 import { pipeline } from "node:stream/promises";
-import type { Readable } from "node:stream";
+import { Transform, type Readable } from "node:stream";
 import path from "node:path";
 import { installPreReceiveHook } from "./git-hooks.js";
 
@@ -212,6 +213,86 @@ export async function openAttachment(repoId: string, id: string): Promise<ReadSt
 /** Delete every attachment of a repository (idempotent). */
 export async function removeAttachments(repoId: string): Promise<void> {
   await rm(attachmentPath(repoId), { recursive: true, force: true });
+}
+
+// ─── Git LFS objects (#305) ──────────────────────────────────────────────────
+//
+// Stored once per server, by content: `<root>-lfs/<oid[0:2]>/<oid[2:4]>/<oid>`.
+// An upload is written to `<root>-lfs/tmp/` first, hashed as it arrives, and
+// moved into place only when its bytes match its oid and size, so a reader never
+// meets a partial or wrong object. Which repositories may read an object is the
+// database's business (RepoLfsObject), not the filesystem's.
+
+const LFS_OID = /^[0-9a-f]{64}$/;
+
+/** A Git LFS object id: a SHA-256 in lowercase hex. */
+export function isLfsOid(oid: string): boolean {
+  return LFS_OID.test(oid);
+}
+
+function lfsRoot(): string {
+  return `${path.resolve(storageRoot())}-lfs`;
+}
+
+export function lfsObjectPath(oid: string): string {
+  if (!isLfsOid(oid)) throw new Error("Invalid LFS object id");
+  return path.join(lfsRoot(), oid.slice(0, 2), oid.slice(2, 4), oid);
+}
+
+/** The upload's bytes aren't the object they were sent as. */
+export class LfsContentMismatch extends Error {}
+
+/**
+ * Store an object from `source`, which must hold exactly `size` bytes whose
+ * SHA-256 is `oid`. When it doesn't, rejects with LfsContentMismatch (at the
+ * first byte too many, if there are too many) and stores nothing.
+ */
+export async function writeLfsObject(oid: string, size: number, source: Readable): Promise<void> {
+  const target = lfsObjectPath(oid);
+  const tmpDir = path.join(lfsRoot(), "tmp");
+  await mkdir(tmpDir, { recursive: true });
+  const tmp = path.join(tmpDir, `${oid}.${randomUUID()}`);
+  const hash = createHash("sha256");
+  let received = 0;
+  const meter = new Transform({
+    transform(chunk: Buffer, _encoding, done) {
+      received += chunk.length;
+      if (received > size) {
+        done(new LfsContentMismatch(`The upload is larger than the ${size} bytes it was sent as.`));
+        return;
+      }
+      hash.update(chunk);
+      done(null, chunk);
+    },
+  });
+  try {
+    await pipeline(source, meter, createWriteStream(tmp, { flags: "wx" }));
+    if (received !== size) {
+      throw new LfsContentMismatch(`The upload is ${received} bytes, not the ${size} it was sent as.`);
+    }
+    if (hash.digest("hex") !== oid) {
+      throw new LfsContentMismatch("The upload's SHA-256 doesn't match its object id.");
+    }
+    await mkdir(path.dirname(target), { recursive: true });
+    await rename(tmp, target);
+  } catch (err) {
+    await rm(tmp, { force: true });
+    throw err;
+  }
+}
+
+/** The stored object's size, or null when it isn't on disk. */
+export async function lfsObjectSize(oid: string): Promise<number | null> {
+  try {
+    return (await stat(lfsObjectPath(oid))).size;
+  } catch {
+    return null;
+  }
+}
+
+/** The object's bytes, all of them or `start` to `end` inclusive. */
+export function openLfsObject(oid: string, range?: { start: number; end: number }): ReadStream {
+  return createReadStream(lfsObjectPath(oid), range);
 }
 
 // ─── CI (Actions) storage (issue #86) ────────────────────────────────────────

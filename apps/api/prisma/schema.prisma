@@ -106,9 +106,6 @@ model User {
   reactions        Reaction[]
   recoveryCodes    RecoveryCode[]
   loginChallenges  LoginChallenge[]
-
-  // Linked GitHub account (#320).
-  githubIdentity   GithubIdentity?
 }
 
 model PersonalAccessToken {
@@ -190,7 +187,6 @@ model Repo {
   redirects           RepoRedirect[]
   pendingTransfer     RepoTransfer?
   issueImport         GithubIssueImport?
-  importToken         GithubImportToken?
   refUpdates          RefUpdate[]
   attachments         Attachment[]
 
@@ -242,6 +238,9 @@ model Repo {
   stars   Star[]
   pins    ProfilePin[]
   watches Watch[]
+
+  // Git LFS objects this repository may download (#305): see RepoLfsObject.
+  lfsObjects RepoLfsObject[]
 
   // Personal-repo name uniqueness is guaranteed by the globally-unique `storageKey`
   // (`<namespaceHandle>/<name>.git`, built from the OWNING handle). We drop the old
@@ -381,7 +380,6 @@ model PullRequest {
   updatedAt   DateTime @updatedAt
   // Brought over from GitHub (#289, phase 3), as on Issue: `author` is then the ghost.
   importedAuthor String?
-  importedAuthorId Int?
 
   repo             Repo                         @relation(fields: [repoId], references: [id], onDelete: Cascade)
   author           User                         @relation(fields: [authorId], references: [id])
@@ -592,17 +590,6 @@ model GithubIssueImport {
   repo Repo @relation(fields: [repoId], references: [id], onDelete: Cascade)
 }
 
-// The GitHub token a person gave for a repository's import (#319), kept only
-// while the import is under way: deleted when it ends or stops, and with the repository.
-model GithubImportToken {
-  repoId    String   @id
-  // AES-256-GCM under its own key from JWT_SECRET (github-import.ts).
-  token     String
-  createdAt DateTime @default(now())
-
-  repo Repo @relation(fields: [repoId], references: [id], onDelete: Cascade)
-}
-
 model RepoRedirect {
   id          String   @id @default(cuid())
   ownerHandle String
@@ -669,7 +656,6 @@ model Issue {
   // Brought over from GitHub (#289): the GitHub username of its author, who has no
   // account here; `author` is then the ghost.
   importedAuthor String?
-  importedAuthorId Int?
 
   repo     Repo          @relation(fields: [repoId], references: [id], onDelete: Cascade)
   author   User          @relation("IssueAuthor",   fields: [authorId],   references: [id])
@@ -701,7 +687,6 @@ model IssueComment {
   updatedAt DateTime @updatedAt
   // Brought over from GitHub (#289), as on Issue.
   importedAuthor String?
-  importedAuthorId Int?
 
   issue  Issue @relation(fields: [issueId], references: [id], onDelete: Cascade)
   author User  @relation("IssueCommentAuthor", fields: [authorId], references: [id])
@@ -1027,7 +1012,6 @@ model Release {
   updatedAt    DateTime @updatedAt
   // Brought over from GitHub (#289), as on Issue: `author` is then the ghost.
   importedAuthor String?
-  importedAuthorId Int?
 
   repo   Repo @relation(fields: [repoId], references: [id], onDelete: Cascade)
   author User @relation("ReleaseAuthor", fields: [authorId], references: [id])
@@ -1079,7 +1063,6 @@ model PullRequestComment {
   updatedAt     DateTime    @updatedAt
   // Brought over from GitHub (#289, phase 3), as on Issue.
   importedAuthor String?
-  importedAuthorId Int?
 
   pullRequest   PullRequest @relation(fields: [pullRequestId], references: [id], onDelete: Cascade)
   author        User        @relation("PRCommentAuthor", fields: [authorId], references: [id])
@@ -1515,20 +1498,6 @@ model ProtectedTag {
 
   @@unique([repoId, pattern])
 }
-// ─── Linked GitHub account (issue #320) ──────────────────────────────────────
-// The GitHub identity a user proved through GitHub's OAuth sign-in. Keyed by
-// GitHub's numeric user id, never the login: logins can be renamed and later
-// taken by someone else. One link per user, one user per GitHub id. No GitHub
-// access token is kept. `login` is for display only and may go stale.
-model GithubIdentity {
-  id        String   @id @default(cuid())
-  userId    String   @unique
-  githubId  Int      @unique
-  login     String
-  createdAt DateTime @default(now())
-
-  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
-}
 
 // ─── Organizations & teams (issue #114) ──────────────────────────────────────────
 //
@@ -1640,4 +1609,30 @@ model TeamRepoAccess {
 model BackfillMarker {
   name        String   @id
   completedAt DateTime @default(now())
+}
+
+// ─── Git LFS (#305) ──────────────────────────────────────────────────────────
+// An object's bytes are stored once per server, by content, at
+// `<GIT_STORAGE_ROOT>-lfs/<oid[0:2]>/<oid[2:4]>/<oid>`. A repository reaches only
+// the objects it links: knowing a file's hash must never be enough to read it out
+// of someone else's repository, so an upload is asked for again even when the
+// server already holds the bytes for another one.
+model LfsObject {
+  // SHA-256 of the content, lowercase hex.
+  oid       String          @id
+  size      BigInt
+  createdAt DateTime        @default(now())
+  repos     RepoLfsObject[]
+}
+
+model RepoLfsObject {
+  repoId    String
+  oid       String
+  createdAt DateTime @default(now())
+
+  repo   Repo      @relation(fields: [repoId], references: [id], onDelete: Cascade)
+  object LfsObject @relation(fields: [oid], references: [oid], onDelete: Cascade)
+
+  @@id([repoId, oid])
+  @@index([oid])
 }
