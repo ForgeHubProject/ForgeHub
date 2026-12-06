@@ -71,15 +71,9 @@ The API is fully functional end-to-end. Below is a summary of what is running.
 | `DELETE` | `/repos/:name/collaborators/:handle` | Remove collaborator |
 | `GET` | `/repos/:handle/:name/storage` | Debug: storage key, path, bare-repo status |
 
-### Snapshots and artifact ingestion
+### Scene snapshots
 
-Snapshots are immutable point-in-time captures of an artifact file. They are created automatically on `git push` and can also be uploaded directly.
-
-| Method | Endpoint | Description |
-|--------|----------|-------------|
-| `POST` | `/repos/:handle/:name/snapshots` | Upload an artifact directly (`multipart/form-data`) |
-| `GET` | `/repos/:handle/:name/snapshots` | List snapshots (filterable by `branch`, `tag`, `commitSha`) |
-| `GET` | `/repos/:handle/:name/snapshots/:id` | Load snapshot with entities and constraints |
+On every `git push`, each file whose format has an official FHR handler is read by that handler, and the scene's nodes, meshes and materials are recorded as a snapshot. Search's Entities tab finds them. ForgeHub has no handlers of its own; every semantic diff, merge and scene reading comes from the official FHR handler.
 
 ### Raw file bytes (issue #157)
 
@@ -112,11 +106,11 @@ What bounds the route instead is the layer that can see what it is limiting: the
 >
 > The bundled conf ships `send_timeout 1h`, where that works out to roughly **0.4 KiB/s (~430 B/s)** on a host with ~1.5 MB of socket buffering. No real client sustains less, which is why this is acceptable rather than a ceiling in disguise — but it is a real limit, so it is stated rather than claimed away. **An operator who needs a lower floor raises `send_timeout`**; that is the only knob, and buffering is host- and tuning-dependent, so re-measure if it matters to you.
 
-### Semantic diff (compare)
+### Semantic diffs
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| `GET` | `/repos/:handle/:name/compare?base=X&target=Y` | Handler-specific diff between two snapshots. Returns entity-level changes (glTF) or line-level changes (text) |
+| `GET` | `/repos/:handle/:name/filediff?path=X&sha=Y` | One file's semantic diff at a commit (against its first parent, or `base`), from the format's official FHR handler |
 
 FHR handlers take whole files, so the server limits how large a file it hands one for a semantic diff, merge, preview or conversion. Viewing and downloading are not limited. A file over the limit, or one whose diff runs past the timeout, gets a `413` saying which, and the file view offers to compute the diff in the reader's browser (up to 100 MiB per revision) or with `forge diff --web` (no limit).
 
@@ -145,7 +139,7 @@ FHR handlers take whole files, so the server limits how large a file it hands on
 | `GET` | `/repos/:handle/:name/pulls/:number` | PR detail with `mergeable` status |
 | `PATCH` | `/repos/:handle/:name/pulls/:number` | Close or reopen a PR |
 | `POST` | `/repos/:handle/:name/pulls/:number/merge` | Auto-merge; returns `{ merged, sha }` or 409 on conflict |
-| `POST` | `/repos/:handle/:name/pulls/:number/merge-resolve` | Resolve conflicts manually — per-hunk for text, per-entity/field for glTF |
+| `POST` | `/repos/:handle/:name/pulls/:number/merge-resolve` | Merge a conflicted PR taking one side where the branches conflict (`strategy`: `ours` or `theirs`) |
 
 ### Repo conventions: templates and CODEOWNERS (issue #89)
 

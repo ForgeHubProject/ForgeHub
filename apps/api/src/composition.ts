@@ -1,7 +1,6 @@
 import { extname } from "node:path";
 import { activeFormatsAtCommit, defaultBranch, listBlobSizes, resolveRefSha, type BlobSize } from "./git-utils.js";
 import { officialFormats } from "./fhr/manifest.js";
-import { GLTF_SCENE_HANDLER_ID, PLAIN_TEXT_HANDLER_ID } from "./handlers/types.js";
 
 // ForgeHub's answer to GitHub's language bar: bin a repo's bytes by artifact
 // FORMAT/DOMAIN rather than programming language. Formats the repo has semantic
@@ -31,11 +30,11 @@ export type Composition = {
   segments: CompositionSegment[];
 };
 
-// Human labels for the two official handler domains. Unknown ids get a
-// prettified fallback so a future handler still reads sensibly.
+// Human labels for handler domains whose id doesn't read well prettified.
+// Unknown ids get a prettified fallback so a future handler still reads sensibly.
 const HANDLER_LABELS: Record<string, string> = {
-  [GLTF_SCENE_HANDLER_ID]: "glTF scene",
-  [PLAIN_TEXT_HANDLER_ID]: "Plain text",
+  "gltf-scene": "glTF scene",
+  "plain-text": "Plain text",
 };
 
 function handlerLabel(id: string): string {

@@ -1,5 +1,5 @@
 import { extname } from "node:path";
-import type { StructuredDiff } from "../handlers/types.js";
+import type { StructuredDiff } from "./structured-diff.js";
 import {
   instantiateWasmHandler,
   WasmBusyError,

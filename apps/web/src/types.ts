@@ -307,23 +307,6 @@ export type Entity = {
   renderRef: { type: string; meshIndex: number } | null;
 };
 
-export type Constraint = {
-  id: string;
-  entityAId: string;
-  entityBId: string;
-  positionFixed: boolean;
-  rotationFixed: boolean;
-  createdAt: string;
-};
-
-export type Snapshot = SnapshotSummary & {
-  repoId: string;
-  /** Present when handler stores UTF-8 inline (e.g. plain-text). */
-  snapshotBody: string | null;
-  entities: Entity[];
-  constraints: Constraint[];
-};
-
 export type DiffEntitySnapshot = {
   entityId: string;
   parentEntityId: string | null;

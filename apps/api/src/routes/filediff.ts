@@ -43,9 +43,8 @@ export async function fileDiffRoutes(app: FastifyInstance) {
       // FHR's manifest is the single source of truth for what is semantically
       // diffable: a file qualifies iff the manifest maps its extension to an
       // official handler AND the repo's .forge/formats at this commit has it in
-      // effect: listed, or no list at all, and not ignored (formatsInEffect). ForgeHub holds no format knowledge of its own and no
-      // longer consults its built-in handler registry to decide this — that
-      // built-in TS fallback has been retired from this path (#74). A community
+      // effect: listed, or no list at all, and not ignored (formatsInEffect).
+      // ForgeHub holds no format knowledge or handlers of its own (#74). A community
       // (non-official) extension resolves to null here and is never run
       // server-side; that path belongs to the consented client sandbox (#70).
       const { active: activeExts, ignored } = await formatsAtCommit(storageKey, sha);
@@ -141,10 +140,10 @@ export async function fileDiffRoutes(app: FastifyInstance) {
 
       // The official FHR wasm handler (resolved from the manifest) is the only
       // engine — the exact binary forge runs, so ForgeHub's diff matches the
-      // CLI's (closes the producer/consumer drift in #59). The built-in TS
-      // handler has been retired from this path (#74): when the official wasm
+      // CLI's (closes the producer/consumer drift in #59). ForgeHub has no
+      // handler of its own to fall back on (#74): when the official wasm
       // handler can't run (release unreachable or the input is rejected), we
-      // return 503 rather than substituting a different engine's answer.
+      // return 503.
       // The base/head commit SHAs are returned so a client renderer (e.g. the 3D
       // scene) can fetch the raw blobs via /rawblob to build geometry.
       const shas = { baseSha: baseSha ?? null, headSha: sha };
