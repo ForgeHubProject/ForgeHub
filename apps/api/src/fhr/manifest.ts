@@ -20,8 +20,6 @@ const CACHE_TTL_MS = 5 * 60 * 1000;
 export type ParsedManifest = {
   /** lowercased file extension (".gltf") → official handler id ("gltf-scene"). */
   formats: Map<string, string>;
-  /** handler id → wasm build download URL (the older Go-only `GOOS=js` build). */
-  wasmUrls: Map<string, string>;
   /** handler id → fhr-wasm-1 module URL (FHR SPEC §7: the contract any language implements). */
   wasmFhr1Urls: Map<string, string>;
   /** handler id → renderer ESM bundle URL. */
@@ -43,11 +41,11 @@ let inflight: Promise<ParsedManifest> | null = null;
  * Project the fhr-official manifest TOML into ForgeHub's three lookups. Shape
  * (see ForgeHubProject/FHR/manifest.toml):
  *   [formats]  ".gltf" = { handler = "gltf-scene", build = "…" }
- *   [assets.handlers."gltf-scene"]  wasm = "https://…/forge-handler-gltf-scene.wasm"
- *                                   "wasm-fhr1" = "https://…/forge-handler-gltf-scene.fhr1.wasm"
+ *   [assets.handlers."gltf-scene"]  "wasm-fhr1" = "https://…/forge-handler-gltf-scene.fhr1.wasm"
  *   [assets.renderers]  "gltf-scene" = "https://…/renderer-gltf-scene.js"
- * Unknown/extra keys (native binaries, metadata) are ignored — ForgeHub only
- * consumes the wasm build and the renderer bundle.
+ * Unknown/extra keys (native binaries, the retired Go-only `wasm` build,
+ * metadata) are ignored — ForgeHub only consumes the fhr-wasm-1 module and the
+ * renderer bundle.
  */
 export function parseManifest(toml: string): ParsedManifest {
   const raw = parseToml(toml) as {
@@ -70,11 +68,8 @@ export function parseManifest(toml: string): ParsedManifest {
     }
   }
 
-  const wasmUrls = new Map<string, string>();
   const wasmFhr1Urls = new Map<string, string>();
   for (const [id, assets] of Object.entries(raw.assets?.handlers ?? {})) {
-    const wasm = assets?.["wasm"];
-    if (typeof wasm === "string") wasmUrls.set(id, wasm);
     const fhr1 = assets?.["wasm-fhr1"];
     if (typeof fhr1 === "string") wasmFhr1Urls.set(id, fhr1);
   }
@@ -84,7 +79,7 @@ export function parseManifest(toml: string): ParsedManifest {
     if (typeof url === "string") rendererUrls.set(id, url);
   }
 
-  return { formats, wasmUrls, wasmFhr1Urls, rendererUrls, builds };
+  return { formats, wasmFhr1Urls, rendererUrls, builds };
 }
 
 /**
@@ -120,11 +115,6 @@ async function getManifest(): Promise<ParsedManifest> {
 /** The official format→handler map (lowercased ext → handler id). */
 export async function officialFormats(): Promise<Map<string, string>> {
   return (await getManifest()).formats;
-}
-
-/** The Go-only wasm build URL for a handler id, or null if the manifest has none. */
-export async function handlerWasmUrl(handlerId: string): Promise<string | null> {
-  return (await getManifest()).wasmUrls.get(handlerId) ?? null;
 }
 
 /** The fhr-wasm-1 module URL for a handler id, or null if the manifest has none. */

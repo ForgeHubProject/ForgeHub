@@ -1,15 +1,13 @@
 import type { DiffChange } from "../types";
-import type { GoConstructor } from "./wasm_exec";
 import { HandlerError, instantiateFhr1, isFhr1 } from "./fhrWasm1";
 
 // The pure wasm-instantiation logic shared by both places it can run: directly
 // (tests, and previously the main thread) and inside browserWasmWorker.ts
 // (issue #177 — the worker port). Nothing here knows about Worker/postMessage.
-// Two kinds of build arrive from the /handlers proxy, told apart by their
-// exports, exactly as the API's wasm-worker.cjs tells them apart server-side:
-// an fhr-wasm-1 module (FHR SPEC §7, any language; fhrWasm1.ts hosts it) and a
-// Go GOOS=js build, whose `__forgeHandler*` global is discovered below. Both
-// come out as the same BrowserWasmHandler.
+// The /handlers proxy serves the handler's fhr-wasm-1 module (FHR SPEC §7, any
+// language; fhrWasm1.ts hosts it). FHR's older Go-only GOOS=js builds are
+// retired (FHR#126): one is refused here, as the API's wasm-worker.cjs refuses
+// it server-side.
 
 /** The structured diff a wasm handler produces — same wire shape the server returns. */
 export type BrowserStructuredDiff = { version: string; format: string; changes: DiffChange[] };
@@ -18,9 +16,8 @@ export type BrowserStructuredDiff = { version: string; format: string; changes: 
 export type WasmPreviewResult = { mediaType?: string; blob?: Uint8Array; error?: string };
 
 /**
- * The callable a loaded wasm build registers: bytes in, raw JSON string out —
- * plus, on handlers that declare one, `preview`, which answers an object so a
- * large preview never round-trips through base64.
+ * A loaded handler: bytes in, raw JSON string out — plus, on handlers that
+ * declare one, `preview`, which answers an object carrying the bytes.
  */
 export type BrowserWasmHandler = {
   diff(base: Uint8Array, head: Uint8Array): string;
@@ -39,67 +36,12 @@ export function previewTypeOf(handler: BrowserWasmHandler): string | null {
 }
 
 /**
- * The two ambient things instantiation reaches for, injectable so the
- * global-discovery logic below is testable without a real Go build.
+ * Instantiate an fhr-wasm-1 module (FHR SPEC §7) as a BrowserWasmHandler:
+ * JSON-string answers, {"error": …} for a refusal. Rejects anything else.
  */
-export type PageInstantiateDeps = {
-  /** Installs `globalThis.Go` (the vendored wasm_exec runtime). */
-  loadGoRuntime: () => Promise<void>;
-  instantiateWasm: (
-    bytes: ArrayBuffer,
-    imports: WebAssembly.Imports,
-  ) => Promise<{ instance: WebAssembly.Instance }>;
-  scope: Record<string, unknown>;
-};
-
-const pageDeps: PageInstantiateDeps = {
-  loadGoRuntime: async () => {
-    await import("./wasm_exec.js"); // side effect: installs globalThis.Go
-  },
-  instantiateWasm: (bytes, imports) => WebAssembly.instantiate(bytes, imports),
-  scope: globalThis as unknown as Record<string, unknown>,
-};
-
-// Instantiate a GOOS=js handler build — mirrors the API's wasm-worker.cjs:
-// snapshot the __forgeHandler* globals, run the program (it registers its api
-// synchronously, then parks on select{}), and pick up the global it added.
-export async function instantiateOnPage(
-  bytes: ArrayBuffer,
-  handlerId: string,
-  deps: PageInstantiateDeps = pageDeps,
-): Promise<BrowserWasmHandler> {
-  await deps.loadGoRuntime();
-  const g = deps.scope;
-  const Go = g["Go"] as GoConstructor | undefined;
-  if (!Go) throw new Error(`wasm ${handlerId}: Go runtime failed to load`);
-
-  const handlerGlobals = () => Object.keys(g).filter((k) => k.startsWith("__forgeHandler"));
-  const before = new Set(handlerGlobals());
-
-  const go = new Go();
-  const { instance } = await deps.instantiateWasm(bytes, go.importObject);
-  void go.run(instance);
-
-  const key = handlerGlobals().find((k) => {
-    const api = g[k] as { diff?: unknown } | undefined;
-    return !before.has(k) && typeof api?.diff === "function";
-  });
-  if (!key) throw new Error(`wasm ${handlerId}: registered no diff() global`);
-  return g[key] as BrowserWasmHandler;
-}
-
-/**
- * Instantiate whichever kind of build `bytes` holds: an fhr-wasm-1 module (FHR
- * SPEC §7) or a Go GOOS=js build. Either way the caller gets the same
- * BrowserWasmHandler: JSON-string answers, {"error": …} for a refusal.
- */
-export async function instantiateHandler(
-  bytes: ArrayBuffer,
-  handlerId: string,
-  deps: PageInstantiateDeps = pageDeps,
-): Promise<BrowserWasmHandler> {
+export async function instantiateHandler(bytes: ArrayBuffer, handlerId: string): Promise<BrowserWasmHandler> {
   const module = await WebAssembly.compile(bytes);
-  if (!isFhr1(module)) return instantiateOnPage(bytes, handlerId, deps);
+  if (!isFhr1(module)) throw new Error(`wasm ${handlerId}: not an fhr-wasm-1 module (FHR SPEC §7)`);
   const call = await instantiateFhr1(module, (line) => console.warn(`[wasm ${handlerId}] ${line}`));
   const json = (fn: () => unknown): string => {
     try {
@@ -113,7 +55,7 @@ export async function instantiateHandler(
     diff: (base, head) => json(() => call("diff", [base, head]).result),
     info: () => json(() => call("info").result),
   };
-  // Only a handler that declares a preview gets the call, as a Go build registers it.
+  // Only a handler that declares a preview gets the call.
   if ((JSON.parse(handler.info!()) as { preview?: string }).preview) {
     handler.preview = (blob) => {
       try {

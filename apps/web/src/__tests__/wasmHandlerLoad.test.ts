@@ -1,102 +1,15 @@
 /**
- * The pure wasm-instantiation logic shared by browserWasm.ts (via the worker)
- * and browserWasmWorker.ts directly — the Go runtime, WebAssembly.instantiate
- * and the global scope are injected here, so the interesting part —
- * discovering the `__forgeHandler*` global a build registers, and only the NEW
- * one — runs for real without a real wasm build.
+ * The pure wasm-instantiation logic browserWasmWorker.ts runs: an fhr-wasm-1
+ * module (FHR SPEC §7) hosted for real, the refusal of anything else (such as a
+ * retired Go GOOS=js build), and the diff output's parsing.
  */
 import { describe, it, expect } from "vitest";
 import { readFileSync } from "node:fs";
-import {
-  instantiateHandler,
-  instantiateOnPage,
-  parseDiffOutput,
-  type PageInstantiateDeps,
-} from "../lib/wasmHandlerLoad";
+import { instantiateHandler, parseDiffOutput } from "../lib/wasmHandlerLoad";
 
 const RAW_DIFF = JSON.stringify({
   format: "gltf-scene",
   changes: [{ path: "nodes/0", kind: "modified", label: "Cube" }],
-});
-
-describe("instantiateOnPage", () => {
-  function pageDeps(
-    scope: Record<string, unknown>,
-    onRun: () => void,
-  ): PageInstantiateDeps {
-    return {
-      loadGoRuntime: async () => {
-        scope["Go"] = class {
-          importObject = {} as WebAssembly.Imports;
-          async run() {
-            // A real handler registers its api synchronously, then parks.
-            onRun();
-            return new Promise<void>(() => {});
-          }
-        };
-      },
-      instantiateWasm: async () => ({ instance: {} as WebAssembly.Instance }),
-      scope,
-    };
-  }
-
-  it("returns the diff api the build registers on the page", async () => {
-    const scope: Record<string, unknown> = {};
-    const api = { diff: () => RAW_DIFF };
-    const handler = await instantiateOnPage(
-      new ArrayBuffer(8),
-      "gltf-scene",
-      pageDeps(scope, () => void (scope["__forgeHandlerGltfScene"] = api)),
-    );
-    expect(handler).toBe(api);
-  });
-
-  it("ignores a handler global that was already on the page", async () => {
-    const stale = { diff: () => '{"changes":[{"path":"stale"}]}' };
-    const fresh = { diff: () => RAW_DIFF };
-    const scope: Record<string, unknown> = { __forgeHandlerStale: stale };
-    const handler = await instantiateOnPage(
-      new ArrayBuffer(8),
-      "gltf-scene",
-      pageDeps(scope, () => void (scope["__forgeHandlerFresh"] = fresh)),
-    );
-    expect(handler).toBe(fresh);
-  });
-
-  it("throws when the Go runtime failed to load", async () => {
-    const scope: Record<string, unknown> = {};
-    await expect(
-      instantiateOnPage(new ArrayBuffer(8), "gltf-scene", {
-        loadGoRuntime: async () => {},
-        instantiateWasm: async () => ({ instance: {} as WebAssembly.Instance }),
-        scope,
-      }),
-    ).rejects.toThrow("Go runtime failed to load");
-  });
-
-  it("throws when the build registers no diff() global", async () => {
-    const scope: Record<string, unknown> = {};
-    await expect(
-      instantiateOnPage(
-        new ArrayBuffer(8),
-        "gltf-scene",
-        pageDeps(scope, () => void (scope["__forgeHandlerBroken"] = { render: () => "" })),
-      ),
-    ).rejects.toThrow("registered no diff() global");
-  });
-
-  it("propagates an instantiation failure (bad wasm bytes)", async () => {
-    const scope: Record<string, unknown> = {};
-    const d = pageDeps(scope, () => {});
-    await expect(
-      instantiateOnPage(new ArrayBuffer(8), "gltf-scene", {
-        ...d,
-        instantiateWasm: async () => {
-          throw new Error("CompileError: invalid wasm");
-        },
-      }),
-    ).rejects.toThrow("invalid wasm");
-  });
 });
 
 describe("parseDiffOutput (same contract as the server runtime)", () => {
@@ -133,7 +46,7 @@ describe("instantiateHandler with an fhr-wasm-1 module", () => {
   const bytes = () => fixture.buffer.slice(fixture.byteOffset, fixture.byteOffset + fixture.byteLength) as ArrayBuffer;
   const enc = (s: string) => new TextEncoder().encode(s);
 
-  it("answers diff and info as JSON strings, as a Go build does", async () => {
+  it("answers diff and info as JSON strings", async () => {
     const h = await instantiateHandler(bytes(), "fixture");
     expect(parseDiffOutput(h.diff(enc("abc"), enc("abcdef")), "fixture")).toEqual({
       version: "1.0",
@@ -153,5 +66,20 @@ describe("instantiateHandler with an fhr-wasm-1 module", () => {
   it("lets a crash surface as a wasm trap, which the worker flags so the module is dropped", async () => {
     const h = await instantiateHandler(bytes(), "fixture");
     expect(() => h.diff(enc("x"), enc("trap"))).toThrow(WebAssembly.RuntimeError);
+  });
+});
+
+describe("instantiateHandler with anything else", () => {
+  it("refuses a module that isn't fhr-wasm-1, such as a retired Go GOOS=js build", async () => {
+    // A minimal module exporting only its memory, as "mem" the way Go's runtime
+    // does: no fhr_alloc / fhr_free / fhr_call.
+    const memoryOnly = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 5, 3, 1, 0, 1, 7, 7, 1, 3, 109, 101, 109, 2, 0]);
+    await expect(instantiateHandler(memoryOnly.buffer, "go-only")).rejects.toThrow(
+      "wasm go-only: not an fhr-wasm-1 module",
+    );
+  });
+
+  it("propagates a compile failure (bad wasm bytes)", async () => {
+    await expect(instantiateHandler(new ArrayBuffer(8), "broken")).rejects.toThrow(WebAssembly.CompileError);
   });
 });

@@ -33,10 +33,10 @@ const MANIFEST = `
 ".glb" = { handler = "gltf-scene", build = "c1c1c1c" }
 
 [assets.handlers."obj"]
-"wasm" = "https://cdn.test/fhr/forge-handler-obj.wasm"
+"wasm-fhr1" = "https://cdn.test/fhr/forge-handler-obj.fhr1.wasm"
 
 [assets.handlers."gltf-scene"]
-"wasm" = "https://cdn.test/fhr/forge-handler-gltf-scene.wasm"
+"wasm-fhr1" = "https://cdn.test/fhr/forge-handler-gltf-scene.fhr1.wasm"
 `;
 
 const GLB = "model/gltf-binary";

@@ -5,45 +5,16 @@
 // which the main thread terminates on timeout. Plain CJS so it runs directly
 // under both tsx (dev) and node (prod) with no TypeScript loader in the worker.
 //
-// Two kinds of module run here, told apart by their exports:
-//   * fhr-wasm-1 (FHR SPEC §7): the contract any language implements, hosted
-//     by fhr-wasm1.cjs with a sandboxed WASI;
-//   * a Go GOOS=js build, the older Go-only form, started with Go's wasm_exec.
-// Both are wrapped in the same `api` shape below, so the message handling — and
-// the runtime on the main thread — doesn't care which one it is.
+// The module is an fhr-wasm-1 handler (FHR SPEC §7), the contract any language
+// implements, hosted by fhr-wasm1.cjs with a sandboxed WASI. FHR's older
+// Go-only GOOS=js builds are retired (FHR#126): one is refused at start.
 const { parentPort, workerData } = require("node:worker_threads");
 const { isFhr1, instantiateFhr1, HandlerError } = require("./fhr-wasm1.cjs");
 
-function handlerGlobals() {
-  return Object.keys(globalThis).filter((k) => k.startsWith("__forgeHandler"));
-}
-
-/** A Go GOOS=js build: run it, and pick up the __forgeHandler* global it registers. */
-async function goApi(module) {
-  require("./wasm_exec.cjs"); // sets this worker's globalThis.Go (+ fs/process stubs)
-  const before = new Set(handlerGlobals());
-  const go = new globalThis.Go();
-  const instance = await WebAssembly.instantiate(module, go.importObject);
-  void go.run(instance); // registers the api synchronously, then parks on select{}
-  const key = handlerGlobals().find((k) => !before.has(k) && typeof globalThis[k]?.diff === "function");
-  if (!key) throw new Error("wasm registered no diff() global");
-  const go_ = globalThis[key];
-  return {
-    memoryBytes: () => instance.exports.mem.buffer.byteLength,
-    info: go_.info,
-    diff: go_.diff,
-    // {blob: base64, conflicts?} JSON string out.
-    merge: (base, ours, theirs) => ({ raw: go_.merge(base, ours, theirs) }),
-    preview: typeof go_.preview === "function" ? go_.preview : undefined,
-    import: typeof go_.import === "function" ? go_.import : undefined,
-    export: typeof go_.export === "function" ? go_.export : undefined,
-  };
-}
-
-/** An fhr-wasm-1 module, answering in the shapes goApi does. */
+/** An fhr-wasm-1 module, wrapped as the calls the message handling below makes. */
 async function fhr1Api(module) {
   const call = await instantiateFhr1(module, (line) => parentPort.postMessage({ type: "log", line }));
-  // JSON-string answers, {"error": …} for a refusal — as a Go build gives them.
+  // JSON-string answers, {"error": …} for a refusal.
   const json = (fn) => {
     try {
       return JSON.stringify(fn());
@@ -106,8 +77,8 @@ function memoryOf(api) {
   try {
     const { bytes } = workerData;
     const module = await WebAssembly.compile(bytes);
-    const fhr1 = isFhr1(module);
-    const api = fhr1 ? await fhr1Api(module) : await goApi(module);
+    if (!isFhr1(module)) throw new Error("not an fhr-wasm-1 module (FHR SPEC §7)");
+    const api = await fhr1Api(module);
 
     // Whether the handler says it can merge (its `info` capabilities, FHR
     // SPEC §7). A build that predates the declaration says nothing, which is
@@ -177,7 +148,7 @@ function memoryOf(api) {
       }
     });
 
-    parentPort.postMessage({ type: "ready", semanticMerge, previewType, canImport, canExport, formats, abi: fhr1 ? "fhr-wasm-1" : "go-js" });
+    parentPort.postMessage({ type: "ready", semanticMerge, previewType, canImport, canExport, formats });
   } catch (e) {
     parentPort.postMessage({ type: "init-error", error: String((e && e.message) || e) });
   }

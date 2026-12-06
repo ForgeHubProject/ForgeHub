@@ -19,7 +19,7 @@ const MANIFEST = `
 ".glb"  = { handler = "gltf-scene", build = "e520cc6" }
 
 [assets.handlers."gltf-scene"]
-"wasm" = "https://example.test/fhr/forge-handler-gltf-scene.wasm"
+"wasm-fhr1" = "https://example.test/fhr/forge-handler-gltf-scene.fhr1.wasm"
 
 [assets.renderers]
 "gltf-scene" = "https://example.test/fhr/renderer-gltf-scene.js"
@@ -96,7 +96,7 @@ describe("officialWasmDiff", () => {
     const res = await officialWasmDiff("scene/model.gltf", gltfExts, Buffer.from("a"), Buffer.from("b"), d);
     expect(res).toEqual({ diff: sampleDiff, handlerId: "gltf-scene" });
     // fetched the official wasm asset from the manifest, not a community source
-    expect(d.fetchImpl).toHaveBeenCalledWith(expect.stringContaining("/forge-handler-gltf-scene.wasm"));
+    expect(d.fetchImpl).toHaveBeenCalledWith(expect.stringContaining("/forge-handler-gltf-scene.fhr1.wasm"));
   });
 
   it("returns null (→ 503, no fallback) when the extension is not opted in", async () => {

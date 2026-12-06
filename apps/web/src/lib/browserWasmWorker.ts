@@ -1,7 +1,7 @@
 import { instantiateHandler, previewTypeOf, type BrowserWasmHandler } from "./wasmHandlerLoad";
 
 // Dedicated Web Worker entry point (issue #177): runs the official handler's
-// wasm build — an fhr-wasm-1 module or a Go build, see instantiateHandler — off
+// fhr-wasm-1 module (FHR SPEC §7, see instantiateHandler) off
 // the page's main thread, so a pathological input hangs only
 // this worker — which browserWasm.ts kills on timeout — instead of freezing
 // the tab. Mirrors the API's wasm-worker.cjs, one thread flavor over (Worker
