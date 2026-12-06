@@ -141,6 +141,21 @@ describe("ingestCommitRange", () => {
     expect(created()).toEqual([]);
   });
 
+  it("skips a file over the handler limit without reading it, and reads one at the limit", async () => {
+    await init(".glb\n");
+    const fits = scene({ nodes: [["Fits"]] });
+    const big = scene({ nodes: [["TooBig"]], meshes: ["x".repeat(200)] });
+    vi.stubEnv("FORGEHUB_HANDLER_MAX_BYTES", String(fits.length));
+    try {
+      const sha = await commit({ "fits.glb": fits, "big.glb": big });
+      await ingestCommitRange("repo-1", repoPath, NULL_SHA, sha);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    expect(officialDiffs.map((d) => d.filePath)).toEqual(["fits.glb"]);
+    expect(created().map((s) => s.sourceFile)).toEqual(["fits.glb"]);
+  });
+
   it("records nothing for a file with no scene in it", async () => {
     await init(".ipynb\n");
     const sha = await commit({ "analysis.ipynb": scene({ cells: ["intro", "plot"] }) });
