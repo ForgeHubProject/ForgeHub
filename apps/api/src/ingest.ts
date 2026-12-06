@@ -3,6 +3,7 @@ import { extname } from "node:path";
 import { promisify } from "node:util";
 import { loadListedFormats } from "./forge-formats.js";
 import { officialHandlerId } from "./fhr/official-handlers.js";
+import { handlerMaxBytes } from "./fhr/limits.js";
 import { ingestSceneSnapshot } from "./fhr-entities.js";
 import { gitDirArgs } from "./git-storage.js";
 
@@ -16,6 +17,9 @@ const execFile = promisify(execFileCb);
 // Only the files a commit changed, against its first parent: a file the commit
 // left alone is already recorded at the commit that last changed it, so
 // re-reading every file at every commit only duplicated the same entities.
+//
+// A file over the handler limit (fhr/limits.ts) is skipped unread, as /filediff
+// refuses it: the handler would not be given it anyway.
 export async function ingestCommitRange(
   repoId: string,
   repoPath: string,
@@ -56,6 +60,7 @@ export async function ingestCommitRange(
     return official.get(ext)!;
   };
 
+  const limit = handlerMaxBytes();
   for (const commit of commits) {
     const { stdout: changedOut } = await execFile(
       "git",
@@ -73,11 +78,17 @@ export async function ingestCommitRange(
       const ext = extname(file).toLowerCase();
       if (!activeExts.has(ext) || !(await isOfficial(ext))) continue;
       try {
+        const { stdout: size } = await execFile(
+          "git",
+          [...gitDirArgs(repoPath), "cat-file", "-s", `${commit.sha}:${file}`],
+          { cwd: repoPath },
+        );
+        if (Number(size.trim()) > limit) continue;
         // Bytes, not text: a UTF-8 decode would corrupt binary formats (.glb).
         const { stdout: content } = await execFile(
           "git",
           [...gitDirArgs(repoPath), "show", `${commit.sha}:${file}`],
-          { cwd: repoPath, maxBuffer: 50 * 1024 * 1024, encoding: "buffer" },
+          { cwd: repoPath, maxBuffer: limit, encoding: "buffer" },
         );
         await ingestSceneSnapshot({
           repoId,
