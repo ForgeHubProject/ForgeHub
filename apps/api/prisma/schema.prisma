@@ -109,6 +109,19 @@ model User {
 
   // Linked GitHub account (#320).
   githubIdentity   GithubIdentity?
+  // ─── Account settings (#258) ────────────────────────────────────────────────────
+  // Additional verified email addresses. The single `email` column stays as the
+  // primary; these are alternates a user can add, verify, and choose between.
+  emailAddresses    EmailAddress[]
+  // GPG public keys a user uploaded so their signed commits show "Verified".
+  gpgKeys           GpgKey[]
+  // SSH keys flagged for signing (not transport): their `!` line in
+  // `~/.ssh/config` equivalent. Reuses SSHKey rows via a flag rather than a new
+  // table — a key is either a transport key or a signing key (or both), never two
+  // rows for one public key. `signingKeys` is the relation filtered to signing=true.
+  // Security log (#258): sign-ins, key and token changes, 2FA changes. One row per
+  // auditable event, kept for as long as the account exists.
+  securityEvents    SecurityEvent[]
 }
 
 model PersonalAccessToken {
@@ -1425,6 +1438,11 @@ model SSHKey {
   fingerprint String    @unique
   lastUsedAt  DateTime?
   lastUsedIp  String?
+  // #258: this key is also a commit-signing key. A signing key verifies signed
+  // commits as the user; a transport key authenticates git over SSH. The same
+  // public key can be both. Kept as a flag so one public key is one row, and the
+  // unique fingerprint stays a deduplication point across both uses.
+  signing     Boolean   @default(false)
   createdAt   DateTime  @default(now())
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
@@ -1669,4 +1687,66 @@ model RepoLfsObject {
 
   @@id([repoId, oid])
   @@index([oid])
+}
+
+// ─── Account settings: emails, GPG keys, security log (#258) ────────────────
+//
+// An additional email address a user verified. The single User.email column
+// stays the primary; these are alternates. `email` is unique per user (a
+// given address belongs to one account), so one user's secondary address
+// can't shadow another's primary. `verifiedAt` null ⇒ the verification mail
+// was sent but the link not yet clicked.
+model EmailAddress {
+  id         String    @id @default(cuid())
+  userId     String
+  email      String    @unique
+  // The verification token is hashed (SHA-256) so a database leak doesn't hand
+  // out the click-through link. Cleared on verify, so a null `verifyTokenHash`
+  // together with a non-null `verifiedAt` means "verified".
+  verifyTokenHash String?
+  verifiedAt DateTime?
+  createdAt  DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+// A GPG public key a user uploaded so their signed commits show "Verified"
+// for the right person (#258). The key is stored ASCII-armored; the keyId
+// (long, 16 hex) is the short display label. A key is "revoked" by deletion.
+model GpgKey {
+  id          String   @id @default(cuid())
+  userId      String
+  keyId       String
+  publicKey   String
+  fingerprint String   @unique
+  createdAt   DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+// A security log row (#258): one auditable event on the user's account.
+// `kind` is a plain string enum — sign_in, sign_out, password_change,
+// two_factor_enable, two_factor_disable, recovery_codes, ssh_key_add,
+// ssh_key_remove, token_create, token_revoke, gpg_key_add, gpg_key_remove,
+// email_add, email_verify, email_remove, email_primary, session_revoke.
+// `ip` and `userAgent` are best-effort from the request; `meta` is a JSON
+// string for anything else (which key, which token name). Kept indefinitely;
+// a user can view their own log, nobody else's.
+model SecurityEvent {
+  id        String   @id @default(cuid())
+  userId    String
+  kind      String
+  ip        String?
+  userAgent String?
+  meta      String?
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([createdAt])
 }

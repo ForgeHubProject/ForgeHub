@@ -1,5 +1,6 @@
 import type { FastifyInstance } from "fastify";
 import { prisma } from "../prisma.js";
+import { recordSecurityEvent } from "../security-log.js";
 
 /**
  * Interactive-login session management (issue #117).
@@ -51,6 +52,7 @@ export async function sessionRoutes(app: FastifyInstance) {
     }
     if (!session.revokedAt) {
       await prisma.session.update({ where: { id }, data: { revokedAt: new Date() } });
+      await recordSecurityEvent(userId, "session_revoke", request, { sessionId: id, ip: session.ip });
     }
     return reply.status(204).send();
   });
