@@ -1,4 +1,4 @@
-import { createHmac, timingSafeEqual } from "node:crypto";
+import { openToken, optionalString, signToken } from "./signed.js";
 
 /**
  * The per-object links Git LFS's batch answer hands out (#305). Each one lets
@@ -18,51 +18,33 @@ export type LfsLink = {
   action: LfsLinkAction;
   /** The object's size: what an upload must hold. */
   size: number;
-  /** Who asked; absent for a guest downloading from a public repository. */
+  /** Who asked, when a person did. */
   userId?: string;
+  /** The deploy key that asked over SSH (lfs/ssh.ts), when one did. Neither: a guest reading a public repository. */
+  deployKeyId?: string;
   /** Expiry, in seconds since the epoch. */
   exp: number;
 };
 
 export const LFS_LINK_SECONDS = 3600;
 
-function signingKey(): Buffer {
-  const secret = process.env["JWT_SECRET"];
-  if (!secret) throw new Error("JWT_SECRET is not set");
-  return createHmac("sha256", secret).update("forgehub git-lfs object links v1").digest();
-}
-
-function signature(payload: string): Buffer {
-  return createHmac("sha256", signingKey()).update(payload).digest();
-}
+const LABEL = "forgehub git-lfs object links v1";
 
 export function signLfsLink(link: Omit<LfsLink, "exp">, now = Date.now()): string {
-  const body: LfsLink = { ...link, exp: Math.floor(now / 1000) + LFS_LINK_SECONDS };
-  const payload = Buffer.from(JSON.stringify(body)).toString("base64url");
-  return `${payload}.${signature(payload).toString("base64url")}`;
+  return signToken(LABEL, link, LFS_LINK_SECONDS, now);
 }
 
 /** The link `token` grants, or null when it is malformed, forged or expired. */
 export function verifyLfsLink(token: string, now = Date.now()): LfsLink | null {
-  const [payload, sig, ...rest] = token.split(".");
-  if (!payload || !sig || rest.length > 0) return null;
-  const given = Buffer.from(sig, "base64url");
-  const expected = signature(payload);
-  if (given.length !== expected.length || !timingSafeEqual(given, expected)) return null;
-  let link: Partial<LfsLink>;
-  try {
-    link = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as Partial<LfsLink>;
-  } catch {
-    return null;
-  }
+  const link = openToken(LABEL, token, now);
   if (
-    typeof link.repoId !== "string" ||
-    typeof link.oid !== "string" ||
-    (link.action !== "download" && link.action !== "upload") ||
-    typeof link.size !== "number" ||
-    (link.userId !== undefined && typeof link.userId !== "string") ||
-    typeof link.exp !== "number" ||
-    link.exp * 1000 <= now
+    !link ||
+    typeof link["repoId"] !== "string" ||
+    typeof link["oid"] !== "string" ||
+    (link["action"] !== "download" && link["action"] !== "upload") ||
+    typeof link["size"] !== "number" ||
+    !optionalString(link["userId"]) ||
+    !optionalString(link["deployKeyId"])
   ) {
     return null;
   }

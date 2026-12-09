@@ -1,45 +1,12 @@
 import type { FastifyInstance } from "fastify";
-import { spawn } from "node:child_process";
 import { extname } from "node:path";
-import { bareRepoPathFromKey } from "../git-storage.js";
-import { activeFormatsAtCommit, blobSizeAtCommit, defaultBranch, resolveRefSha } from "../git-utils.js";
+import { activeFormatsAtCommit, defaultBranch, resolveRefSha } from "../git-utils.js";
+import { headBytes, statFile } from "../lfs/files.js";
 import { officialHandlerId } from "../fhr/official-handlers.js";
 import { canRead, resolveRepo } from "../repo-access.js";
 
 /** Bytes inspected for a NUL, as git does when it decides a file is binary. */
 const BINARY_SNIFF = 8000;
-
-/**
- * Whether a blob is binary: a NUL in its first 8000 bytes, git's own test.
- * Streams only those bytes, so a large model is never read whole.
- */
-function isBinaryBlob(storageKey: string, sha: string, path: string): Promise<boolean> {
-  return new Promise((resolve, reject) => {
-    const child = spawn("git", ["--git-dir", bareRepoPathFromKey(storageKey), "cat-file", "blob", `${sha}:${path}`], {
-      cwd: bareRepoPathFromKey(storageKey),
-    });
-    let seen = 0;
-    let done = false;
-    const finish = (binary: boolean) => {
-      if (done) return;
-      done = true;
-      child.kill();
-      resolve(binary);
-    };
-    child.stdout.on("data", (chunk: Buffer) => {
-      const look = chunk.subarray(0, BINARY_SNIFF - seen);
-      if (look.includes(0)) return finish(true);
-      seen += look.length;
-      if (seen >= BINARY_SNIFF) finish(false);
-    });
-    child.on("error", (e) => { if (!done) { done = true; reject(e); } });
-    child.on("close", (code) => {
-      if (done) return;
-      if (code !== 0) { done = true; return reject(new Error(`git cat-file exited with ${code}`)); }
-      finish(false);
-    });
-  });
-}
 
 export async function blobMetaRoutes(app: FastifyInstance) {
   // GET /repos/:handle/:name/blob-meta?ref=&path=  — what the file page's
@@ -47,7 +14,8 @@ export async function blobMetaRoutes(app: FastifyInstance) {
   // the tree, so a 3D model's is known too), whether it's binary (git's test,
   // first 8000 bytes), and, when FHR's manifest has a handler for its
   // extension, which one and whether this repo has semantic diffs on for it
-  // (its .forge/formats at that commit).
+  // (its .forge/formats at that commit). A file kept in Git LFS is described as
+  // its object, with `lfs` saying so and whether this server has the object.
   app.get("/repos/:handle/:name/blob-meta", { preHandler: [app.optionalAuthenticate] }, async (request, reply) => {
     const { handle, name } = request.params as { handle: string; name: string };
     const { ref: refQ, path } = request.query as { ref?: string; path?: string };
@@ -63,8 +31,12 @@ export async function blobMetaRoutes(app: FastifyInstance) {
     if (!ref || ref.startsWith("-")) return reply.status(404).send({ error: "Ref not found" });
     const sha = await resolveRefSha(storageKey, ref);
     if (!sha) return reply.status(404).send({ error: "Ref not found" });
-    const size = await blobSizeAtCommit(storageKey, sha, path);
-    if (size === null) return reply.status(404).send({ error: "File not found" });
+    const stat = await statFile({ id: repo.id, storageKey }, sha, path);
+    if (stat.kind === "error") return reply.status(500).send({ error: "Failed to read the file at this commit" });
+    if (stat.kind !== "blob" && stat.kind !== "lfs-missing") return reply.status(404).send({ error: "File not found" });
+    const lfs = stat.kind === "lfs-missing"
+      ? { oid: stat.oid, size: stat.size, stored: false }
+      : stat.lfs ? { oid: stat.oid, size: stat.size, stored: true } : null;
 
     const ext = extname(path).toLowerCase();
     let handlerId: string | null = null;
@@ -76,9 +48,11 @@ export async function blobMetaRoutes(app: FastifyInstance) {
     const [semanticDiffs, binary] = await Promise.all([
       handlerId ? activeFormatsAtCommit(storageKey, sha).then((s) => s.has(ext)) : Promise.resolve(false),
       // Whether the file has a source view: a text file with a renderer gets
-      // Preview | Code | Blame on its page (FHR#112).
-      isBinaryBlob(storageKey, sha, path),
+      // Preview | Code | Blame on its page (FHR#112). git's test: a NUL in the
+      // first 8000 bytes. Unknown for an LFS object that isn't here; the page
+      // says it's missing instead.
+      stat.kind === "blob" ? headBytes({ id: repo.id, storageKey }, stat, BINARY_SNIFF).then((b) => b.includes(0)) : Promise.resolve(false),
     ]);
-    return { ref, sha, path, size, binary, format: handlerId ? { ext, handlerId, semanticDiffs } : null };
+    return { ref, sha, path, size: stat.size, binary, lfs, format: handlerId ? { ext, handlerId, semanticDiffs } : null };
   });
 }

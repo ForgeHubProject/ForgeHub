@@ -34,6 +34,11 @@ jobs:
           # directory; ForgeHub must name them (--git-dir) to work there too.
           git config --global safe.bareRepository explicit
 
+      # The Git LFS end-to-end test drives the real client (#305). Runner images
+      # ship it; install it if one doesn't. The test sets up its own LFS config.
+      - name: Git LFS client
+        run: git lfs version || (sudo apt-get update && sudo apt-get install -y git-lfs && git lfs version)
+
       - name: Run API tests
         run: npm run test -w @forgehub/api
         env:

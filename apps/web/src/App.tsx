@@ -32,6 +32,9 @@ import { SettingsSSHKeysPage } from "./pages/SettingsSSHKeysPage";
 import { SettingsSessionsPage } from "./pages/SettingsSessionsPage";
 import { SettingsSecurityPage } from "./pages/SettingsSecurityPage";
 import { SettingsRenderingPage } from "./pages/SettingsRenderingPage";
+import { SettingsEmailsPage } from "./pages/SettingsEmailsPage";
+import { SettingsGpgKeysPage } from "./pages/SettingsGpgKeysPage";
+import { SettingsSecurityLogPage } from "./pages/SettingsSecurityLogPage";
 import { UserProfilePage } from "./pages/UserProfilePage";
 import { YourWorkPage } from "./pages/YourWorkPage";
 import { KeyboardShortcuts } from "./components/KeyboardShortcuts";
@@ -262,6 +265,18 @@ function AppRoutes() {
             signIn
           )
         }
+      />
+      <Route
+        path="/settings/emails"
+        element={authed ? <SettingsEmailsPage token={token!} user={user!} onLogout={handleLogout} /> : signIn}
+      />
+      <Route
+        path="/settings/gpg-keys"
+        element={authed ? <SettingsGpgKeysPage token={token!} user={user!} onLogout={handleLogout} /> : signIn}
+      />
+      <Route
+        path="/settings/security-log"
+        element={authed ? <SettingsSecurityLogPage token={token!} user={user!} onLogout={handleLogout} /> : signIn}
       />
       <Route
         path="/issues"
