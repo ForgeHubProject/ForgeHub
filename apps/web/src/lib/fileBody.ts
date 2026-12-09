@@ -11,8 +11,10 @@ import type { BlobMeta } from "../api";
  *   so the page shows what its latest commit changed.
  * - "binary": any other binary file: its size and a download, never its bytes
  *   decoded as text.
+ * - "lfs-missing": a file stored with Git LFS whose object isn't on the server:
+ *   there is nothing to draw, only the pointer, so the page says so.
  */
-export type FileBody = "pending" | "renderer" | "text" | "latest-change" | "binary";
+export type FileBody = "pending" | "renderer" | "text" | "latest-change" | "binary" | "lfs-missing";
 
 /**
  * `meta` is the blob's facts: undefined while they load, null when they could
@@ -21,8 +23,9 @@ export type FileBody = "pending" | "renderer" | "text" | "latest-change" | "bina
 export function fileBody(f: {
   semantic: boolean;
   manifestSettled: boolean;
-  meta: Pick<BlobMeta, "binary" | "format"> | null | undefined;
+  meta: Pick<BlobMeta, "binary" | "format" | "lfs"> | null | undefined;
 }): FileBody {
+  if (f.meta?.lfs && !f.meta.lfs.stored) return "lfs-missing";
   if (f.semantic) return "renderer";
   if (!f.manifestSettled || f.meta === undefined) return "pending";
   if (f.meta?.binary) return f.meta.format?.semanticDiffs ? "latest-change" : "binary";

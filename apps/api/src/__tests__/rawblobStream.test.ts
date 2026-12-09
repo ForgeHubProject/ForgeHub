@@ -165,10 +165,17 @@ async function waitFor(predicate: () => Promise<boolean> | boolean, timeoutMs = 
   }
 }
 
-/** How many `git cat-file blob <oid>` children are alive right now. */
+/**
+ * How many `git cat-file blob <oid>` children of THIS process are alive right
+ * now. The API under test runs in-process, so its git children are ours. The
+ * fixture is deterministic, so every run of this file anywhere on the machine
+ * (another worktree, another checkout's suite) streams the same oid; counted
+ * machine-wide, their children made "nothing left running" fail on git we never
+ * spawned, and could satisfy "the child really is ours" with one we didn't.
+ */
 async function catFileProcesses(oid: string): Promise<number> {
   try {
-    const { stdout } = await execFile("pgrep", ["-fc", `cat-file blob ${oid}`]);
+    const { stdout } = await execFile("pgrep", ["-P", String(process.pid), "-fc", `cat-file blob ${oid}`]);
     return Number(stdout.trim());
   } catch {
     return 0; // pgrep exits 1 when nothing matches
@@ -298,7 +305,9 @@ describe("GET /rawblob — streamed, no size ceiling", () => {
     // and `end` fire with nobody listening yet — before pkill ran, and the test
     // hung until its timeout instead of failing.
     await new Promise<void>((resolve) => res.once("data", () => { res.pause(); resolve(); }));
-    const killed = await execFile("pkill", ["-f", `cat-file blob ${bigOid}`]).then(() => true, () => false);
+    // Ours only — see catFileProcesses for why that matters.
+    const killed = await execFile("pkill", ["-P", String(process.pid), "-f", `cat-file blob ${bigOid}`])
+      .then(() => true, () => false);
     expect(killed).toBe(true);
 
     const outcome = await readOutcome(res);
@@ -365,16 +374,31 @@ describe("GET /rawblob — streamed, no size ceiling", () => {
   it("leaves no git process behind when the client disappears mid-stream", async () => {
     const { res, abort } = await open(url("big.bin", headSha));
     expect(res.statusCode).toBe(200);
-    // Take one chunk so we are provably mid-body, then vanish.
-    await new Promise<void>((resolve) => res.once("data", () => resolve()));
+    // Take one chunk so we are provably mid-body, then stop reading — and keep
+    // not reading until we vanish. The pause is what makes the precondition
+    // below hold. `once("data")` alone leaves the body flowing, so the client
+    // goes on draining at full speed; on a fast machine all 26 MiB is through
+    // before `pgrep` runs, git has exited cleanly, and there is nothing to find
+    // — or, if `pgrep` wins, git can still finish on its own before `abort()`,
+    // and the assertion at the end passes without proving anything. Paused,
+    // backpressure pins git mid-blob: the bytes in flight are bounded by the
+    // server's send buffer, the client's receive buffer (which TCP autotuning
+    // grows only as the client reads, and it has read one chunk), git's stdout
+    // pipe and Node's stream buffers. Measured on a host whose tcp_rmem max is
+    // 32 MiB: git stalls at ~2.8 MiB of the 26 MiB blob.
+    await new Promise<void>((resolve) => res.once("data", () => { res.pause(); resolve(); }));
     // The child really is running and really is ours to clean up.
     expect(await catFileProcesses(bigOid)).toBeGreaterThan(0);
     abort();
 
     // Deliberately no assertion on how git dies — EPIPE vs SIGPIPE vs SIGTERM
     // is platform-dependent. What matters is that nothing is left running.
+    // Two things tear git down here, so removing either one alone stays green:
+    // the route's kill-on-close, and Fastify destroying a stream payload when
+    // the response closes (git then dies on EPIPE). This fails when neither
+    // happens — verified by removing the kill and stubbing out that destroy.
     expect(await waitFor(async () => (await catFileProcesses(bigOid)) === 0)).toBe(true);
-  }, 30_000);
+  }, 45_000); // longer than waitFor's deadline, so a leak fails the assertion above, not the test timeout
 });
 
 /**

@@ -7,6 +7,7 @@ import { registrationMode } from "../registration.js";
 import { createUserAccount } from "../user-service.js";
 import { hashToken } from "../tokens.js";
 import { decryptSecret, hashRecoveryCode, matchTotp } from "../two-factor.js";
+import { recordSecurityEvent } from "../security-log.js";
 
 /** How long the second sign-in step (#258) stays open after the password. */
 const CHALLENGE_TTL_MS = 5 * 60_000;
@@ -225,6 +226,7 @@ export async function authRoutes(app: FastifyInstance) {
     // Signed in: the lock starts over.
     await prisma.loginChallenge.deleteMany({ where: { userId: user.id } });
     const token = await issueSessionToken(request, reply, user.id);
+    await recordSecurityEvent(user.id, "sign_in", request, { twoFactor: true });
     return { user: publicUser(user), token };
   });
 

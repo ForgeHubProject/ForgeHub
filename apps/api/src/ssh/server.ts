@@ -12,6 +12,9 @@ import { fingerprintFromRaw } from "./keys.js";
 import { generateEd25519KeyPair, isTruncatedEd25519Key } from "./keygen.js";
 import { resolveActorByFingerprint, touchSshKey, touchDeployKey, type SshActor } from "./store.js";
 import { KEYS_USER, KEY_LOOKUP_COMMAND, decodeForwardUser, forwardKeys, isForwardKey, isOwnAddress, isPrivateAddress } from "./forward.js";
+import { lfsEnabled } from "../lfs/settings.js";
+import { lfsAuthenticateAnswer, type LfsOperation } from "../lfs/ssh.js";
+import { configuredSiteOrigin } from "../site-origin.js";
 
 const { Server, utils: sshUtils } = ssh2;
 
@@ -96,7 +99,8 @@ export function failureRecordCount(): number {
  * reusing the SAME access checks and post-receive ingestion as smart-HTTP
  * (`routes/git-http.ts` + `git-push-shared.ts`). Hard-off unless FORGEHUB_SSH_PORT
  * is set (mirroring how CI gates on FORGEHUB_CI). Only `publickey` auth and only
- * the two git exec commands are accepted — no shell, no pty, no port forwarding.
+ * the two git exec commands, plus `git-lfs-authenticate` (lfs/ssh.ts), are
+ * accepted — no shell, no pty, no port forwarding.
  */
 
 /** No real git command is anywhere near this long; refuse before running a regex on it. */
@@ -119,17 +123,35 @@ export function parseGitCommand(command: string): ParsedGitCommand | null {
   const trimmed = command.trim();
   const m = /^(git-upload-pack|git-receive-pack)\s+(.+)$/.exec(trimmed);
   if (!m) return null;
-  const service = m[1] as GitService;
+  const path = parseRepoPath(m[2]);
+  return path ? { service: m[1] as GitService, ...path } : null;
+}
 
-  let arg = m[2].trim();
+/** `'/owner/repo.git'` and its variants (quotes, leading slash and `.git` all optional) → owner/repo. */
+function parseRepoPath(raw: string): { ownerHandle: string; repoName: string } | null {
+  let arg = raw.trim();
   if ((arg.startsWith("'") && arg.endsWith("'")) || (arg.startsWith('"') && arg.endsWith('"'))) {
     arg = arg.slice(1, -1);
   }
   arg = arg.trim().replace(/^\/+/, "").replace(/\.git$/i, "");
   const segments = arg.split("/").filter(Boolean);
   if (segments.length !== 2) return null;
+  return { ownerHandle: segments[0].toLowerCase(), repoName: segments[1].toLowerCase() };
+}
 
-  return { service, ownerHandle: segments[0].toLowerCase(), repoName: segments[1].toLowerCase() };
+type ParsedLfsCommand = { ownerHandle: string; repoName: string; operation: LfsOperation };
+
+/**
+ * `git-lfs-authenticate <path> <download|upload>`, which git-lfs runs to find a
+ * repository's LFS endpoint when its remote is SSH (lfs/ssh.ts). git-lfs sends
+ * the path unquoted, as the remote URL has it; quotes are tolerated anyway.
+ */
+export function parseLfsAuthenticateCommand(command: string): ParsedLfsCommand | null {
+  if (command.length > MAX_COMMAND_LENGTH) return null;
+  const m = /^git-lfs-authenticate\s+('[^']*'|"[^"]*"|\S+)\s+(download|upload)$/.exec(command.trim());
+  if (!m) return null;
+  const path = parseRepoPath(m[1]!);
+  return path ? { ...path, operation: m[2] as LfsOperation } : null;
 }
 
 // ─── access decisions ─────────────────────────────────────────────────────────
@@ -221,6 +243,64 @@ function fail(stream: ServerChannel, message: string, code = 128): void {
   }
 }
 
+/** The repository a command names; a renamed repository's old name still works over SSH (#256). */
+async function findRepoForSsh(ownerHandle: string, repoName: string) {
+  const repo = await resolveRepo(ownerHandle, repoName);
+  if (repo) return repo;
+  const id = await redirectedRepoId(ownerHandle, repoName);
+  return id ? prisma.repo.findFirst({ where: { id }, include: repoAccessInclude }) : null;
+}
+
+/** Record that the key was used, best effort. */
+function touchKey(actor: SshActor, ip: string): void {
+  if (actor.kind === "user") touchSshKey(actor.sshKeyId, ip);
+  else if (actor.kind === "deploy") touchDeployKey(actor.deployKeyId, ip);
+}
+
+/**
+ * Answer `git-lfs-authenticate`: where the repository's LFS endpoint is, with a
+ * sign-in for it as this key (lfs/ssh.ts). Access is decided as for the git
+ * command it stands beside: a download as a clone, an upload as a push.
+ */
+async function handleLfsAuthenticate(
+  actor: SshActor,
+  parsed: ParsedLfsCommand,
+  stream: ServerChannel,
+  ip: string,
+): Promise<void> {
+  if (!lfsEnabled()) {
+    fail(stream, "Git LFS is turned off on this server.", 1);
+    return;
+  }
+  const repo = await findRepoForSsh(parsed.ownerHandle, parsed.repoName);
+  if (!repo || !repo.storageKey) {
+    fail(stream, "repository not found", 1);
+    return;
+  }
+  const decision = decideAccess(actor, repo, parsed.operation === "upload" ? "git-receive-pack" : "git-upload-pack");
+  if (!decision.allowed) {
+    fail(stream, decision.reason, 1);
+    return;
+  }
+  // The endpoint is HTTPS, at the site's own address, which an SSH connection doesn't carry.
+  const origin = configuredSiteOrigin();
+  if (!origin) {
+    fail(stream, "Git LFS over SSH needs this server's PUBLIC_URL set. Until then, use the HTTPS remote for LFS.", 1);
+    return;
+  }
+  const who =
+    actor.kind === "user"
+      ? { userId: actor.userId, sshKeyId: actor.sshKeyId }
+      : actor.kind === "deploy"
+        ? { deployKeyId: actor.deployKeyId }
+        : {};
+  const answer = lfsAuthenticateAnswer(origin, parsed, { repoId: repo.id, operation: parsed.operation, ...who });
+  touchKey(actor, ip);
+  stream.write(`${JSON.stringify(answer)}\n`);
+  stream.exit(0);
+  stream.end();
+}
+
 async function handleExec(
   app: FastifyInstance,
   actor: SshActor,
@@ -228,19 +308,19 @@ async function handleExec(
   stream: ServerChannel,
   ip: string,
 ): Promise<void> {
+  const lfs = parseLfsAuthenticateCommand(command);
+  if (lfs) {
+    await handleLfsAuthenticate(actor, lfs, stream, ip);
+    return;
+  }
   const parsed = parseGitCommand(command);
   if (!parsed) {
-    fail(stream, "only 'git-upload-pack' and 'git-receive-pack' are supported over SSH");
+    // git-lfs tries git-lfs-transfer first and, refused, asks git-lfs-authenticate instead.
+    fail(stream, "only 'git-upload-pack', 'git-receive-pack' and 'git-lfs-authenticate' are supported over SSH");
     return;
   }
 
-  // A renamed repository's old name still works over SSH (#256).
-  let repo = await resolveRepo(parsed.ownerHandle, parsed.repoName);
-  if (!repo) {
-    const id = await redirectedRepoId(parsed.ownerHandle, parsed.repoName);
-    if (id) repo = await prisma.repo.findFirst({ where: { id }, include: repoAccessInclude });
-  }
-
+  const repo = await findRepoForSsh(parsed.ownerHandle, parsed.repoName);
   if (!repo || !repo.storageKey) {
     fail(stream, "repository not found");
     return;
@@ -292,8 +372,7 @@ async function handleExec(
     if (parsed.service === "git-receive-pack" && shasBefore) {
       void runPostReceiveEffects(app, { id: repo.id, storageKey }, actorUserId, repoPath, shasBefore);
     }
-    if (actor.kind === "user") touchSshKey(actor.sshKeyId, ip);
-    else if (actor.kind === "deploy") touchDeployKey(actor.deployKeyId, ip);
+    touchKey(actor, ip);
     try {
       stream.exit(code ?? 0);
       stream.end();

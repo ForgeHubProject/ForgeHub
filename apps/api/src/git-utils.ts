@@ -1298,7 +1298,7 @@ export async function listTree(
   }
 }
 
-export type BlobSize = { path: string; size: number };
+export type BlobSize = { path: string; size: number; /** The blob's id (lets LFS pointers be told apart). */ oid?: string };
 
 /**
  * Every blob reachable from a ref with its byte size, via `git ls-tree -r -l`.
@@ -1318,7 +1318,7 @@ export async function listBlobSizes(storageKey: string, ref: string): Promise<Bl
       const meta = line.slice(0, tab).trim().split(/\s+/);
       if (meta[1] !== "blob") continue;
       const size = parseInt(meta[3] ?? "0", 10);
-      result.push({ path: line.slice(tab + 1), size: Number.isFinite(size) ? size : 0 });
+      result.push({ path: line.slice(tab + 1), size: Number.isFinite(size) ? size : 0, oid: meta[2] });
     }
     return result;
   } catch {
@@ -1630,14 +1630,23 @@ export async function readBlobAsBuffer(
   const limit = handlerMaxBytes();
   if (stat.size > limit) return { kind: "too-large", size: stat.size };
 
+  const buf = await readBlobByOid(storageKey, stat.oid, limit);
+  return buf ? { kind: "ok", buf } : { kind: "error" };
+}
+
+/**
+ * A blob's bytes by its oid, or null when git fails or the blob has more than
+ * `maxBytes`. For blobs whose size is already known to fit (see statBlob).
+ */
+export function readBlobByOid(storageKey: string, oid: string, maxBytes: number): Promise<Buffer | null> {
   const cwd = bareRepoPathFromKey(storageKey);
   return new Promise((resolve) => {
     execFileCb(
       "git",
-      ["--git-dir", cwd, "cat-file", "blob", stat.oid],
-      { cwd, maxBuffer: limit, encoding: "buffer" },
+      ["--git-dir", cwd, "cat-file", "blob", oid],
+      { cwd, maxBuffer: maxBytes, encoding: "buffer" },
       (err, stdout) => {
-        resolve(err ? { kind: "error" } : { kind: "ok", buf: stdout as unknown as Buffer });
+        resolve(err ? null : (stdout as unknown as Buffer));
       },
     );
   });

@@ -1,7 +1,7 @@
 import { extname } from "node:path";
 import type { FastifyInstance } from "fastify";
 import { canRead, resolveRepo } from "../repo-access.js";
-import { readBlobAsBuffer, statBlob } from "../git-utils.js";
+import { lfsMissingBody, readStatBytes, statFile } from "../lfs/files.js";
 import { handlerBuild } from "../fhr/manifest.js";
 import { ByteCache, ifNoneMatchHits } from "../fhr/byte-cache.js";
 import {
@@ -41,11 +41,15 @@ export async function previewRoutes(app: FastifyInstance) {
       const storageKey = repo.storageKey;
       if (!storageKey) return reply.status(404).send({ error: "Repository has no storage" });
 
-      const stat = await statBlob(storageKey, sha, filePath);
+      // A file kept in Git LFS is read as its object, not its pointer (#305).
+      const files = { id: repo.id, storageKey };
+      const stat = await statFile(files, sha, filePath);
       switch (stat.kind) {
         case "missing":
         case "not-blob":
           return reply.status(404).send({ error: "File not found at this commit" });
+        case "lfs-missing":
+          return reply.status(404).send(lfsMissingBody(stat, filePath));
         case "invalid":
           return reply.status(400).send({ error: "Invalid 'path' or 'sha'" });
         case "error":
@@ -87,7 +91,7 @@ export async function previewRoutes(app: FastifyInstance) {
 
       let hit = previewCache.get(etag);
       if (!hit) {
-        const read = await readBlobAsBuffer(storageKey, sha, filePath);
+        const read = await readStatBytes(files, stat);
         if (read.kind !== "ok") {
           return reply.status(500).send({ error: "Failed to read file content at this commit" });
         }

@@ -1,5 +1,6 @@
 import { extname } from "node:path";
 import { activeFormatsAtCommit, defaultBranch, listBlobSizes, resolveRefSha, type BlobSize } from "./git-utils.js";
+import { lfsPointerSizes } from "./lfs/files.js";
 import { officialFormats } from "./fhr/manifest.js";
 
 // ForgeHub's answer to GitHub's language bar: bin a repo's bytes by artifact
@@ -185,11 +186,18 @@ export async function getComposition(storageKey: string, ref?: string): Promise<
   const cached = cache.get(key);
   if (cached) return { ...cached, ref: branch };
 
-  const [blobs, activeExts, official] = await Promise.all([
+  const [listed, activeExts, official] = await Promise.all([
     listBlobSizes(storageKey, sha),
     activeFormatsAtCommit(storageKey, sha),
     officialFormats().catch(() => new Map<string, string>()),
   ]);
+
+  // A file kept in Git LFS counts at its own size, not its pointer's (#305).
+  const lfsSizes = await lfsPointerSizes(
+    storageKey,
+    listed.flatMap((b) => (b.oid ? [{ oid: b.oid, size: b.size }] : [])),
+  ).catch(() => new Map<string, number>());
+  const blobs = listed.map((b) => (b.oid && lfsSizes.has(b.oid) ? { ...b, size: lfsSizes.get(b.oid)! } : b));
 
   const comp: Composition = { ref: branch, sha, ...buildComposition(blobs, activeExts, official) };
   cache.set(key, comp);

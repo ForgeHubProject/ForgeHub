@@ -54,12 +54,14 @@ beforeAll(async () => {
   storageRoot = await mkdtemp(join(tmpdir(), "fh-org-profile-test-"));
   process.env["GIT_STORAGE_ROOT"] = storageRoot;
   process.env["AVATAR_MAX_BYTES"] = "1024";
+  process.env["JWT_SECRET"] = "test-secret-at-least-16-chars";
   app = await buildServer();
 }, 30_000);
 afterAll(async () => {
   await app.close();
   delete process.env["GIT_STORAGE_ROOT"];
   delete process.env["AVATAR_MAX_BYTES"];
+  delete process.env["JWT_SECRET"];
   await rm(storageRoot, { recursive: true, force: true });
 });
 beforeEach(() => {
