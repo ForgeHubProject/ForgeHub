@@ -74,6 +74,7 @@ services:
       # Git LFS (#305): on (default) | off, and the largest file in bytes.
       FORGEHUB_LFS: "${FORGEHUB_LFS:-}"
       FORGEHUB_LFS_MAX_OBJECT_BYTES: "${FORGEHUB_LFS_MAX_OBJECT_BYTES:-}"
+      FORGEHUB_LFS_QUOTA_BYTES: "${FORGEHUB_LFS_QUOTA_BYTES:-}"
     ports:
       # Bound to loopback only — NPM (on the same host) proxies in from the internet.
       - "127.0.0.1:${WEB_PORT:-8080}:80"

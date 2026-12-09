@@ -111,9 +111,10 @@ describe("prisma migration history", () => {
     try {
       // The same command docker-entrypoint.sh runs at boot.
       const deploy = await prisma(["migrate", "deploy"], { DATABASE_URL: url });
-      expect(`${deploy.code}: ${deploy.out}${deploy.err}`.slice(0, 4000)).toContain(
-        "All migrations have been successfully applied",
-      );
+      // Check the whole output, not a prefix: the success line comes after the
+      // list of applied migrations, which grows past any fixed slice.
+      const output = `${deploy.code}: ${deploy.out}${deploy.err}`;
+      expect(output.includes("All migrations have been successfully applied"), output.slice(0, 4000)).toBe(true);
 
       // And the database it built is the one the Prisma client expects — a
       // migration can apply cleanly and still leave the schema wrong.

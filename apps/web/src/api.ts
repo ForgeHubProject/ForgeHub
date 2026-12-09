@@ -2993,6 +2993,18 @@ export async function claimGithubWork(token: string): Promise<{ claimed: number 
   return req("/user/github/claim", { method: "POST", token });
 }
 
+/** What a repository keeps in Git LFS, and its owner against their cap (#305): its settings page. */
+export type RepoLfsStorage = {
+  enabled: boolean;
+  repo: { objects: number; bytes: number; inheritedObjects: number; inheritedBytes: number };
+  owner: { bytes: number; quotaBytes: number | null };
+  maxObjectBytes: number;
+};
+
+export async function getRepoLfsStorage(token: string, handle: string, repoName: string): Promise<RepoLfsStorage> {
+  return req(`/repos/${handle}/${repoName}/lfs`, { token });
+}
+
 export async function listDeployKeys(token: string, handle: string, repoName: string): Promise<{ keys: DeployKey[] }> {
   return req(`/repos/${handle}/${repoName}/keys`, { token });
 }
