@@ -9,6 +9,7 @@ import type {
   Review, ReviewComment, ReviewCommentPosition, SSHKey, SavedFilter,
   SessionInfo, SyncForkResult, Team, TimelineEvent,
   TreeCommits, TreeEntry, User, WatchLevel, Webhook, WebhookDelivery, WebhookEvent, WorkflowRun,
+  GpgKey, EmailAddress, SecurityEvent,
 } from "./types";
 import { signInPath } from "./lib/guest";
 
@@ -2912,6 +2913,53 @@ export async function addSSHKey(token: string, title: string, publicKey: string)
 
 export async function deleteSSHKey(token: string, id: string): Promise<void> {
   return req(`/user/keys/${id}`, { method: "DELETE", token });
+}
+
+/** Mark an SSH key as a commit-signing key (or stop) (#258). */
+export async function setSSHKeySigning(token: string, id: string, signing: boolean): Promise<SSHKey> {
+  return req(`/user/keys/${id}/signing`, { method: "PATCH", token, body: JSON.stringify({ signing }) });
+}
+
+// ─── Account emails, GPG keys, security log (#258) ─────────────────────────────
+
+export async function listEmails(token: string): Promise<{ primary: string; showEmailOnCommits: boolean; emails: EmailAddress[] }> {
+  return req("/users/me/emails", { token });
+}
+
+export async function addEmail(token: string, email: string): Promise<EmailAddress> {
+  return req("/users/me/emails", { method: "POST", token, body: JSON.stringify({ email }) });
+}
+
+export async function verifyEmail(token: string, verifyToken: string): Promise<{ verified: boolean; email: string }> {
+  return req("/users/me/emails/verify", { method: "POST", token, body: JSON.stringify({ token: verifyToken }) });
+}
+
+export async function deleteEmail(token: string, id: string): Promise<void> {
+  return req(`/users/me/emails/${id}`, { method: "DELETE", token });
+}
+
+export async function makeEmailPrimary(token: string, id: string): Promise<{ primary: string }> {
+  return req(`/users/me/emails/${id}/primary`, { method: "POST", token });
+}
+
+export async function setEmailPrivacy(token: string, showEmail: boolean): Promise<{ showEmail: boolean }> {
+  return req("/users/me/email-privacy", { method: "PUT", token, body: JSON.stringify({ showEmail }) });
+}
+
+export async function listGpgKeys(token: string): Promise<{ keys: GpgKey[] }> {
+  return req("/users/me/gpg-keys", { token });
+}
+
+export async function addGpgKey(token: string, publicKey: string): Promise<GpgKey> {
+  return req("/users/me/gpg-keys", { method: "POST", token, body: JSON.stringify({ publicKey }) });
+}
+
+export async function deleteGpgKey(token: string, id: string): Promise<void> {
+  return req(`/users/me/gpg-keys/${id}`, { method: "DELETE", token });
+}
+
+export async function getSecurityLog(token: string): Promise<{ events: SecurityEvent[] }> {
+  return req("/users/me/security-log", { token });
 }
 
 // ─── Linked GitHub account (issue #320) ───────────────────────────────────────

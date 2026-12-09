@@ -7,6 +7,7 @@ import {
   base32, decryptSecret, encryptSecret, hashRecoveryCode, matchTotp, newRecoveryCodes, newTotpSecret, otpauthUri,
 } from "../two-factor.js";
 import { sessionOnly } from "./account.js";
+import { recordSecurityEvent } from "../security-log.js";
 
 /**
  * Settings → Password and authentication (#258): change your password, and turn
@@ -56,6 +57,7 @@ export async function securityRoutes(app: FastifyInstance) {
       // A second sign-in step opened with the old password closes too.
       prisma.loginChallenge.deleteMany({ where: { userId: me.id } }),
     ]);
+    await recordSecurityEvent(me.id, "password_change", request);
     return reply.status(204).send();
   });
 
@@ -99,6 +101,7 @@ export async function securityRoutes(app: FastifyInstance) {
     if (won.count === 0) return reply.status(409).send({ error: "Start the setup again" });
     const recoveryCodes = newRecoveryCodes();
     await prisma.$transaction(recoveryCodeWrites(me.id, recoveryCodes));
+    await recordSecurityEvent(me.id, "two_factor_enable", request);
     return { recoveryCodes };
   });
 
@@ -110,6 +113,7 @@ export async function securityRoutes(app: FastifyInstance) {
     if (!me.totpEnabledAt) return reply.status(409).send({ error: "Two-factor authentication is off" });
     const recoveryCodes = newRecoveryCodes();
     await prisma.$transaction(recoveryCodeWrites(me.id, recoveryCodes));
+    await recordSecurityEvent(me.id, "recovery_codes", request);
     return { recoveryCodes };
   });
 
@@ -123,6 +127,19 @@ export async function securityRoutes(app: FastifyInstance) {
       prisma.recoveryCode.deleteMany({ where: { userId: me.id } }),
       prisma.loginChallenge.deleteMany({ where: { userId: me.id } }),
     ]);
+    await recordSecurityEvent(me.id, "two_factor_disable", request);
     return reply.status(204).send();
+  });
+
+  // GET /users/me/security-log — the user's own auditable events, newest first.
+  app.get("/users/me/security-log", { preHandler: [app.authenticate] }, async (request, reply) => {
+    if (!sessionOnly(request, reply)) return reply;
+    const events = await prisma.securityEvent.findMany({
+      where: { userId: request.user.sub },
+      orderBy: { createdAt: "desc" },
+      take: 200,
+      select: { id: true, kind: true, ip: true, userAgent: true, meta: true, createdAt: true },
+    });
+    return { events };
   });
 }

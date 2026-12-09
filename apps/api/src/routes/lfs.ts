@@ -1,19 +1,14 @@
 import { Readable } from "node:stream";
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { prisma } from "../prisma.js";
-import { canRead, canWrite } from "../repo-access.js";
-import { hasScope } from "../scopes.js";
 import { siteOrigin } from "../site-origin.js";
 import { LfsContentMismatch, isLfsOid, openLfsObject, writeLfsObject } from "../git-storage.js";
 import { heldLfsSize } from "../lfs/pointers.js";
 import { formatBytes, lfsEnabled, lfsLimitsFor } from "../lfs/settings.js";
 import { LFS_LINK_SECONDS, lfsLinkFromHeader, signLfsLink, type LfsLink, type LfsLinkAction } from "../lfs/links.js";
-import {
-  findRepoForGit,
-  parseRepoNameWithGitSuffix,
-  resolveActorFromAuthHeader,
-  type ActorAuth,
-} from "./git-http.js";
+import { lfsMayRead, lfsUploadRefusal, type LfsActor } from "../lfs/access.js";
+import { lfsSshActor, lfsSshSignInFromHeader } from "../lfs/ssh.js";
+import { findRepoForGit, parseRepoNameWithGitSuffix, resolveActorFromAuthHeader } from "./git-http.js";
 
 /**
  * Git LFS over HTTPS (#305): the batch API and the basic transfer, at
@@ -26,7 +21,8 @@ import {
  *   POST verify          after an upload: is the object there now?
  *
  * The batch call signs in as git does (password, session token or personal
- * access token) and is checked as a clone or a push would be. Each object then
+ * access token), or with what git-lfs-authenticate handed out over SSH
+ * (lfs/ssh.ts), and is checked as a clone or a push would be. Each object then
  * travels on its own short-lived link (lfs/links.ts), not the person's
  * credentials. A repository reaches only the objects it links (RepoLfsObject):
  * an upload is asked for again even when the server already holds the bytes for
@@ -42,6 +38,7 @@ const LFS_JSON = "application/vnd.git-lfs+json";
 export const MAX_BATCH_OBJECTS = 1000;
 
 const LINK_REFUSED = "This object link isn't valid or has expired. Run the git command again.";
+const SSH_SIGN_IN_REFUSED = "This SSH sign-in isn't valid for this repository, or has expired. Run the git command again.";
 
 type RepoParams = { handle: string; repo: string };
 type ObjectParams = RepoParams & { oid: string };
@@ -75,13 +72,8 @@ async function repoFor(params: RepoParams): Promise<GitRepo | null> {
   return repo?.storageKey ? repo : null;
 }
 
-/** Why `userId` may not upload to `repo`, or null when they may. */
-function uploadRefusal(repo: GitRepo, userId: string | undefined, scopes?: ActorAuth["scopes"]): string | null {
-  if (repo.archivedAt) return "This repository is archived and read-only.";
-  if (!canWrite(repo, userId)) return "Write access denied";
-  if (scopes && !hasScope(scopes, "repo:write")) return "Token is missing the 'repo:write' scope";
-  return null;
-}
+/** Who a link was signed for. */
+const linkActor = (link: LfsLink): LfsActor => ({ userId: link.userId, deployKeyId: link.deployKeyId });
 
 /** The link a request carries for `action` on `oid`, or null. */
 function linkFor(authorization: string | undefined, action: LfsLinkAction, oid: unknown): LfsLink | null {
@@ -158,15 +150,28 @@ export async function lfsRoutes(app: FastifyInstance) {
       return sendError(reply, 413, `Ask about at most ${MAX_BATCH_OBJECTS} objects at a time.`);
     }
 
-    const actor = await resolveActorFromAuthHeader(app, request);
-    if (!canRead(repo, actor?.userId)) {
+    // Over SSH, git-lfs-authenticate's sign-in; over HTTPS, git's own credentials.
+    let actor: LfsActor | undefined;
+    const signIn = lfsSshSignInFromHeader(request.headers.authorization);
+    if (signIn !== undefined) {
+      if (!signIn || signIn.repoId !== repo.id || (operation === "upload" && signIn.operation !== "upload")) {
+        return sendError(reply, 403, SSH_SIGN_IN_REFUSED);
+      }
+      const viaKey = await lfsSshActor(signIn);
+      if (!viaKey) return sendError(reply, 403, "The SSH key this sign-in was made with has been removed.");
+      actor = viaKey;
+    } else {
+      actor = await resolveActorFromAuthHeader(app, request);
+    }
+    if (!(await lfsMayRead(repo, actor ?? {}))) {
       return actor ? sendError(reply, 404, "Repository not found") : askForCredentials(reply);
     }
     if (operation === "upload") {
       if (!actor && !repo.archivedAt) return askForCredentials(reply);
-      const refused = uploadRefusal(repo, actor?.userId, actor?.scopes);
+      const refused = await lfsUploadRefusal(repo, actor ?? {});
       if (refused) return sendError(reply, 403, refused);
     }
+    const who = { userId: actor?.userId, deployKeyId: actor?.deployKeyId };
 
     const limits = lfsLimitsFor(repo);
     const base =
@@ -189,7 +194,7 @@ export async function lfsRoutes(app: FastifyInstance) {
       const held = await heldLfsSize(repo.id, oid);
       if (operation === "download") {
         if (held === null) return { oid, size, error: { code: 404, message: "Object does not exist" } };
-        const link = { repoId: repo.id, oid, action: "download" as const, size: held, userId: actor?.userId };
+        const link = { repoId: repo.id, oid, action: "download" as const, size: held, ...who };
         return { oid, size: held, authenticated: true, actions: { download: action(link, `${base}/objects/${oid}`) } };
       }
       if (held === size) return { oid, size }; // already here: nothing to send
@@ -197,7 +202,7 @@ export async function lfsRoutes(app: FastifyInstance) {
         const message = `${formatBytes(size)} is over this server's limit of ${formatBytes(limits.maxObjectBytes)} per file.`;
         return { oid, size, error: { code: 422, message } };
       }
-      const link = { repoId: repo.id, oid, action: "upload" as const, size, userId: actor?.userId };
+      const link = { repoId: repo.id, oid, action: "upload" as const, size, ...who };
       return {
         oid,
         size,
@@ -218,7 +223,7 @@ export async function lfsRoutes(app: FastifyInstance) {
     const repo = await repoFor(request.params);
     if (!repo || repo.id !== link.repoId) return sendError(reply, 404, "Repository not found");
     // The link was signed for someone who could write; they may not any more.
-    const refused = uploadRefusal(repo, link.userId);
+    const refused = await lfsUploadRefusal(repo, linkActor(link));
     if (refused) return sendError(reply, 403, refused);
     const { maxObjectBytes } = lfsLimitsFor(repo);
     if (link.size > maxObjectBytes) {
@@ -248,7 +253,7 @@ export async function lfsRoutes(app: FastifyInstance) {
     const link = linkFor(request.headers.authorization, "download", request.params.oid);
     if (!link) return sendError(reply, 403, LINK_REFUSED);
     const repo = await repoFor(request.params);
-    if (!repo || repo.id !== link.repoId || !canRead(repo, link.userId)) {
+    if (!repo || repo.id !== link.repoId || !(await lfsMayRead(repo, linkActor(link)))) {
       return sendError(reply, 404, "Repository not found");
     }
     const size = await heldLfsSize(repo.id, link.oid);
