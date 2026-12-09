@@ -2,7 +2,8 @@ import { Readable } from "node:stream";
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { prisma } from "../prisma.js";
 import { siteOrigin } from "../site-origin.js";
-import { LfsContentMismatch, isLfsOid, lfsObjectSize, openLfsObject, writeLfsObject } from "../git-storage.js";
+import { LfsContentMismatch, isLfsOid, openLfsObject, writeLfsObject } from "../git-storage.js";
+import { heldLfsSize } from "../lfs/pointers.js";
 import { formatBytes, lfsEnabled, lfsLimitsFor } from "../lfs/settings.js";
 import { LFS_LINK_SECONDS, lfsLinkFromHeader, signLfsLink, type LfsLink, type LfsLinkAction } from "../lfs/links.js";
 import { lfsMayRead, lfsUploadRefusal, type LfsActor } from "../lfs/access.js";
@@ -90,17 +91,6 @@ async function linkObject(repoId: string, oid: string, size: number): Promise<vo
   await prisma.repoLfsObject
     .upsert({ where: { repoId_oid: { repoId, oid } }, create: { repoId, oid }, update: {} })
     .catch(exists);
-}
-
-/** The size of `oid` as `repoId` holds it, or null when the repository doesn't link it or the bytes are gone. */
-async function heldSize(repoId: string, oid: string): Promise<number | null> {
-  const row = await prisma.repoLfsObject.findUnique({
-    where: { repoId_oid: { repoId, oid } },
-    select: { object: { select: { size: true } } },
-  });
-  if (!row) return null;
-  const onDisk = await lfsObjectSize(oid);
-  return onDisk === Number(row.object.size) ? onDisk : null;
 }
 
 /**
@@ -201,7 +191,7 @@ export async function lfsRoutes(app: FastifyInstance) {
       if (typeof size !== "number" || !Number.isSafeInteger(size) || size < 0) {
         return { oid, size, error: { code: 422, message: "An object's size is a whole number of bytes." } };
       }
-      const held = await heldSize(repo.id, oid);
+      const held = await heldLfsSize(repo.id, oid);
       if (operation === "download") {
         if (held === null) return { oid, size, error: { code: 404, message: "Object does not exist" } };
         const link = { repoId: repo.id, oid, action: "download" as const, size: held, ...who };
@@ -266,7 +256,7 @@ export async function lfsRoutes(app: FastifyInstance) {
     if (!repo || repo.id !== link.repoId || !(await lfsMayRead(repo, linkActor(link)))) {
       return sendError(reply, 404, "Repository not found");
     }
-    const size = await heldSize(repo.id, link.oid);
+    const size = await heldLfsSize(repo.id, link.oid);
     if (size === null) return sendError(reply, 404, "Object does not exist");
 
     reply.header("Content-Type", "application/octet-stream").header("Accept-Ranges", "bytes");
@@ -290,7 +280,7 @@ export async function lfsRoutes(app: FastifyInstance) {
     if (!link) return sendError(reply, 403, LINK_REFUSED);
     const repo = await repoFor(request.params);
     if (!repo || repo.id !== link.repoId) return sendError(reply, 404, "Repository not found");
-    const held = await heldSize(repo.id, link.oid);
+    const held = await heldLfsSize(repo.id, link.oid);
     if (held === null) return sendError(reply, 404, "Object does not exist");
     if (held !== size) return sendError(reply, 422, `The stored object is ${held} bytes, not ${String(size)}.`);
     reply.header("Content-Type", LFS_JSON);

@@ -202,7 +202,11 @@ export function BlobViewer({ token, handle, repoName, ref, path, repoBase, befor
   // A binary file nothing draws is never decoded as text: it shows what its
   // latest commit changed when its format has semantic diffs, else a download.
   const body = fileBody({ semantic, manifestSettled, meta });
-  const binaryBody = body === "latest-change" || body === "binary";
+  const lfsMissing = body === "lfs-missing";
+  const binaryBody = body === "latest-change" || body === "binary" || lfsMissing;
+  // A file stored with Git LFS is never edited or replaced on the web: a web
+  // commit would put its bytes in git where the pointer belongs (#305).
+  const inLfs = !!meta?.lfs;
   const declineView = useCallback(() => {
     // Loading now, in the same render that drops `semantic`, so the "File not
     // found" branch (no content, not semantic) never shows before the fetch.
@@ -428,6 +432,14 @@ export function BlobViewer({ token, handle, repoName, ref, path, repoBase, befor
                 </>
               )}
               {meta && formatBytes(meta.size)}
+              {meta?.lfs && (
+                <span title={meta.lfs.stored
+                  ? "Git keeps a small pointer to this file; its bytes are stored with Git LFS."
+                  : "Git keeps a small pointer to this file, but its Git LFS object isn't on this server."}>
+                  <span className="text-fh-border-strong"> · </span>
+                  Stored with Git LFS
+                </span>
+              )}
               {meta?.format && (
                 <span title={meta.format.semanticDiffs
                   ? `Diffs of ${meta.format.ext} files are semantic in this repository (FHR handler "${meta.format.handlerId}").`
@@ -440,7 +452,7 @@ export function BlobViewer({ token, handle, repoName, ref, path, repoBase, befor
             </span>
           </div>
           <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-            {canEdit && meta?.binary === false && meta.size <= EDITABLE_BYTES && (
+            {canEdit && meta?.binary === false && !inLfs && meta.size <= EDITABLE_BYTES && (
               <Tooltip label="Edit this file">
                 <button
                   type="button"
@@ -454,9 +466,9 @@ export function BlobViewer({ token, handle, repoName, ref, path, repoBase, befor
             )}
             <div role="group" aria-label="File" className="inline-flex overflow-hidden rounded-md border border-fh-border">
               {[
-                { label: "Raw", icon: <CodeGlyph />, onClick: () => void openRaw(), show: true },
+                { label: "Raw", icon: <CodeGlyph />, onClick: () => void openRaw(), show: !lfsMissing },
                 { label: "Copy", icon: <CopyIcon />, onClick: copy, show: !semantic && content !== null },
-                { label: "Download", icon: <DownloadIcon />, onClick: () => void download(), show: true },
+                { label: "Download", icon: <DownloadIcon />, onClick: () => void download(), show: !lfsMissing },
               ].filter((a) => a.show).map((a, i) => (
                 <Tooltip key={a.label} label={a.label === "Copy" ? "Copy file contents" : a.label === "Raw" ? "View raw" : "Download raw file"}>
                   <button
@@ -472,7 +484,7 @@ export function BlobViewer({ token, handle, repoName, ref, path, repoBase, befor
               ))}
             </div>
             <HeaderAction icon={<LinkIcon />} onClick={copyPermalink}>Permalink</HeaderAction>
-            {targets.length > 0 && (
+            {targets.length > 0 && !lfsMissing && (
               <DropdownMenu
                 align="end"
                 trigger={
@@ -514,7 +526,7 @@ export function BlobViewer({ token, handle, repoName, ref, path, repoBase, befor
               {canEdit && (
                 <>
                   <DropdownSeparator />
-                  {meta?.binary && (
+                  {meta?.binary && !inLfs && (
                     <DropdownItem onSelect={() => navigate(`${repoBase}/upload/${ref}${path.includes("/") ? `/${path.slice(0, path.lastIndexOf("/"))}` : ""}`)}>
                       Upload a new version
                     </DropdownItem>
@@ -528,7 +540,15 @@ export function BlobViewer({ token, handle, repoName, ref, path, repoBase, befor
           </div>
         </div>
 
-        {body === "latest-change" ? (
+        {lfsMissing ? (
+          <div className="p-8 text-center text-fh-sm text-fh-fg-muted" data-testid="lfs-missing">
+            <p className="text-fh-fg">This file is stored with Git LFS, but its object isn&apos;t on this server.</p>
+            <p className="mt-2">
+              Git has only a pointer to it{meta ? ` (${formatBytes(meta.size)})` : ""}. Whoever pushed it can upload it with{" "}
+              <code className="rounded bg-fh-surface-muted px-1 py-0.5 font-mono text-fh-xs text-fh-fg">git lfs push --all origin</code>.
+            </p>
+          </div>
+        ) : body === "latest-change" ? (
           <LatestFileChange token={token} handle={handle} repoName={repoName} repoBase={repoBase} gitRef={ref} path={path} />
         ) : body === "binary" ? (
           <div className="p-8 text-center text-fh-sm text-fh-fg-muted" data-testid="binary-file">

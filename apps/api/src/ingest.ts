@@ -1,11 +1,14 @@
 import { execFile as execFileCb } from "node:child_process";
+import { readFile } from "node:fs/promises";
 import { extname } from "node:path";
 import { promisify } from "node:util";
 import { loadListedFormats } from "./forge-formats.js";
 import { officialHandlerId } from "./fhr/official-handlers.js";
 import { handlerMaxBytes } from "./fhr/limits.js";
 import { ingestSceneSnapshot } from "./fhr-entities.js";
-import { gitDirArgs } from "./git-storage.js";
+import { gitDirArgs, lfsObjectPath } from "./git-storage.js";
+import { heldLfsSize, parseLfsPointer } from "./lfs/pointers.js";
+import { lfsEnabled } from "./lfs/settings.js";
 
 const execFile = promisify(execFileCb);
 
@@ -90,10 +93,25 @@ export async function ingestCommitRange(
           [...gitDirArgs(repoPath), "show", `${commit.sha}:${file}`],
           { cwd: repoPath, maxBuffer: limit, encoding: "buffer" },
         );
+        // A file kept in Git LFS is read as its object (#305). git-lfs uploads
+        // objects before it pushes the commits naming them, so they're here by
+        // now, unless the push skipped LFS (or came from an import).
+        let bytes = content;
+        const pointer = lfsEnabled() ? parseLfsPointer(content) : null;
+        if (pointer) {
+          const held = await heldLfsSize(repoId, pointer.oid);
+          if (held === null) {
+            console.error(`[ingest] skipping ${file}@${commit.sha.slice(0, 7)}: its Git LFS object isn't on this server`);
+            continue;
+          }
+          // Over the handler limit, as a file in git is (above): skipped unread.
+          if (held > limit) continue;
+          bytes = await readFile(lfsObjectPath(pointer.oid));
+        }
         await ingestSceneSnapshot({
           repoId,
           sourceFile: file,
-          bytes: content,
+          bytes,
           label: commit.message || null,
           gitCommitSha: commit.sha,
           activeExts,

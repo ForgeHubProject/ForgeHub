@@ -22,6 +22,16 @@ describe("fileBody: what a file page draws", () => {
     expect(fileBody({ semantic: false, manifestSettled: true, meta: { binary: true, format: null } })).toBe("binary");
   });
 
+  it("says so when a file's Git LFS object isn't on the server, whatever would draw it", () => {
+    const lfs = { oid: "a".repeat(64), size: 1234, stored: false };
+    expect(fileBody({ semantic: true, manifestSettled: true, meta: { binary: false, format: null, lfs } })).toBe("lfs-missing");
+    expect(fileBody({ semantic: false, manifestSettled: true, meta: { binary: false, format: null, lfs } })).toBe("lfs-missing");
+    // Stored: the object is the file, drawn like any other.
+    const stored = { ...lfs, stored: true };
+    expect(fileBody({ semantic: true, manifestSettled: true, meta: { binary: true, format: null, lfs: stored } })).toBe("renderer");
+    expect(fileBody({ semantic: false, manifestSettled: true, meta: { binary: true, format: null, lfs: stored } })).toBe("binary");
+  });
+
   it("shows a binary design file's latest change when its diffs are semantic", () => {
     expect(fileBody({ semantic: false, manifestSettled: true, meta: { binary: true, format: figcraft } })).toBe("latest-change");
     // Not opted in to .forge/formats: nothing semantic to show, so a download.

@@ -1,7 +1,8 @@
 import { extname } from "node:path";
 import type { FastifyInstance } from "fastify";
 import { canRead, resolveRepo } from "../repo-access.js";
-import { git, activeFormatsAtCommit, handlerPinsAtCommit, blobSizeAtCommit, resolveRefSha } from "../git-utils.js";
+import { git, activeFormatsAtCommit, handlerPinsAtCommit, resolveRefSha } from "../git-utils.js";
+import { fileSize } from "../lfs/files.js";
 import { officialHandlerId } from "../fhr/official-handlers.js";
 import { handlerBuild } from "../fhr/manifest.js";
 import { wasmModuleUrl } from "../fhr/wasm-assets.js";
@@ -83,13 +84,15 @@ export async function fileDiffMetaRoutes(app: FastifyInstance) {
       // Sizes are the honest download cost, so an unknown one is never quietly
       // reported as zero: null means "the blob is not in that tree" and nothing
       // else, and a git failure fails the request instead (#66 P4 honest costs).
+      // A file in Git LFS costs its object's size, which /rawblob serves (#305).
+      const files = { id: repo.id, storageKey };
       let baseSize: number | null;
       let headSize: number | null;
       try {
         [baseSize, headSize] = await Promise.all([
           // basePath is where the file lived before a rename; it defaults to `path`.
-          baseSha ? blobSizeAtCommit(storageKey, baseSha, basePath || filePath) : Promise.resolve(null),
-          blobSizeAtCommit(storageKey, sha, filePath),
+          baseSha ? fileSize(files, baseSha, basePath || filePath) : Promise.resolve(null),
+          fileSize(files, sha, filePath),
         ]);
       } catch {
         return reply.status(503).send({ error: "Could not size this file's blobs" });

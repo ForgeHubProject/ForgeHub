@@ -1,14 +1,8 @@
 import { extname } from "node:path";
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { canRead, resolveRepo } from "../repo-access.js";
-import {
-  git,
-  readBlobAsBuffer,
-  statBlob,
-  openBlobStream,
-  formatsAtCommit,
-} from "../git-utils.js";
-import type { BlobReadResult } from "../git-utils.js";
+import { git, formatsAtCommit } from "../git-utils.js";
+import { lfsMissingBody, openFileStream, readFileBytes, statFile, type FileRead } from "../lfs/files.js";
 import { rawblobMaxBytes, RAWBLOB_SHARED_MAX_AGE_SECONDS } from "../rawblob-limits.js";
 import { officialHandlerId, officialWasmDiffOutcome } from "../fhr/official-handlers.js";
 import { formatSize, handlerMaxBytes } from "../fhr/limits.js";
@@ -90,11 +84,13 @@ export async function fileDiffRoutes(app: FastifyInstance) {
         }
       }
 
-      const absent: BlobReadResult = { kind: "missing" };
+      // A file kept in Git LFS is diffed as the object its pointer names (#305).
+      const files = { id: repo.id, storageKey };
+      const absent: FileRead = { kind: "missing" };
       const [baseRead, headRead] = await Promise.all([
         // basePath is where the file lived before a rename; it defaults to `path`.
-        baseSha ? readBlobAsBuffer(storageKey, baseSha, basePath || filePath) : Promise.resolve(absent),
-        readBlobAsBuffer(storageKey, sha, filePath),
+        baseSha ? readFileBytes(files, baseSha, basePath || filePath) : Promise.resolve(absent),
+        readFileBytes(files, sha, filePath),
       ]);
 
       // Order matters, and it runs most-fundamental-first: a request that was
@@ -109,6 +105,12 @@ export async function fileDiffRoutes(app: FastifyInstance) {
       }
       if (headRead.kind === "error" || baseRead.kind === "error") {
         return reply.status(500).send({ error: "Failed to read file content at this commit" });
+      }
+      // A pointer whose object was never uploaded here: the file exists, but
+      // there is nothing to diff it with, and the pointer text isn't the file.
+      const lfsMissing = [headRead, baseRead].find((r) => r.kind === "lfs-missing");
+      if (lfsMissing?.kind === "lfs-missing") {
+        return reply.status(404).send(lfsMissingBody(lfsMissing, filePath));
       }
       // The semantic engine is wasm and takes whole buffers, so this route is
       // genuinely capped — but a file over the cap is present, and saying
@@ -229,7 +231,9 @@ export async function fileDiffRoutes(app: FastifyInstance) {
       // Everything that can refuse the request happens here, while the headers
       // are still writable. Past this point the only way to signal failure is to
       // abort the socket, so nothing below is allowed to be a judgement call.
-      const stat = await statBlob(storageKey, sha, filePath);
+      // A file kept in Git LFS is served as its object, not its pointer (#305).
+      const files = { id: repo.id, storageKey };
+      const stat = await statFile(files, sha, filePath);
       switch (stat.kind) {
         case "missing":
         // A tree/tag/commit at that path is not file bytes, and this route only
@@ -237,6 +241,8 @@ export async function fileDiffRoutes(app: FastifyInstance) {
         // pretty-printed tree listing, because `git show <sha>:<dir>` exits 0.)
         case "not-blob":
           return reply.status(404).send({ error: "File not found at this commit" });
+        case "lfs-missing":
+          return reply.status(404).send(lfsMissingBody(stat, filePath));
         case "invalid":
           // The request itself can't be formed — a NUL in the path. That is the
           // caller's bug, and 400 says so rather than blaming the repository.
@@ -258,7 +264,8 @@ export async function fileDiffRoutes(app: FastifyInstance) {
       }
 
       // The blob oid is a perfect strong validator and costs nothing — it is
-      // already in hand from the pre-flight. (@fastify/etag would hash the body
+      // already in hand from the pre-flight. (For a file in Git LFS it's the
+      // object's SHA-256, which is just as good.) (@fastify/etag would hash the body
       // instead, which on a multi-gigabyte blob is exactly the O(filesize) work
       // streaming exists to avoid.) The same unchanged file at many commits
       // shares one ETag, so a client re-fetching it across revisions gets 304s
@@ -302,7 +309,8 @@ export async function fileDiffRoutes(app: FastifyInstance) {
           .header("Cache-Control", cacheControl)
           // Honest: git blobs are zlib-deflated with no random access, so the
           // origin cannot satisfy a Range. Saying `none` stops download managers
-          // from attempting resumes that would silently restart.
+          // from attempting resumes that would silently restart. (An LFS object
+          // could be ranged, and the LFS API does; this route keeps one answer.)
           .header("Accept-Ranges", "none")
           .header("X-Content-Type-Options", "nosniff");
 
@@ -344,7 +352,7 @@ export async function fileDiffRoutes(app: FastifyInstance) {
       // how big the blob is or how long the transfer takes — only to git itself
       // failing. A slow client stays served for as long as it keeps reading.
       const socket = reply.raw.socket;
-      const child = openBlobStream(storageKey, stat.oid, () => {
+      const file = openFileStream(files, stat, () => {
         // A HEAD cannot reach this line any more — it is answered above without
         // ever spawning a child. The guard stays because the failure it names is
         // real and cheap to keep out: a HEAD finishes long before a large blob
@@ -366,9 +374,9 @@ export async function fileDiffRoutes(app: FastifyInstance) {
       // abandoned multi-gigabyte download must not leave a git process pinned.
       // This fires on normal completion too, where it is a no-op on an already
       // exited child.
-      reply.raw.once("close", () => child.kill());
+      reply.raw.once("close", () => file.stop());
       sendHeaders();
-      return reply.send(child.stdout);
+      return reply.send(file.stream);
     },
   });
 }
