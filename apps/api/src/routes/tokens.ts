@@ -3,6 +3,7 @@ import { prisma } from "../prisma.js";
 import { generateToken } from "../tokens.js";
 import { createTokenBodySchema } from "../validation.js";
 import { normalizeRequestedScopes, parseScopes, serializeScopes } from "../scopes.js";
+import { recordSecurityEvent } from "../security-log.js";
 
 export async function tokenRoutes(app: FastifyInstance) {
   // Managing tokens is an `admin`-scoped action: a session/JWT always passes, but
@@ -22,6 +23,7 @@ export async function tokenRoutes(app: FastifyInstance) {
     const record = await prisma.personalAccessToken.create({
       data: { userId: request.user.sub, name: parsed.data.name, tokenHash: hash, tokenPrefix: prefix, expiresAt, scopes },
     });
+    await recordSecurityEvent(request.user.sub, "token_create", request, { name: record.name, prefix: record.tokenPrefix });
 
     // `token` is only ever returned here, at creation time — the server never stores or shows it again.
     return reply.status(201).send({
@@ -60,6 +62,7 @@ export async function tokenRoutes(app: FastifyInstance) {
       return reply.status(404).send({ error: "Token not found" });
     }
     await prisma.personalAccessToken.delete({ where: { id } });
+    await recordSecurityEvent(request.user.sub, "token_revoke", request, { name: token.name, prefix: token.tokenPrefix });
     return reply.status(204).send();
   });
 }

@@ -83,6 +83,32 @@ export type SSHKey = {
   fingerprint: string;
   lastUsedAt: string | null;
   lastUsedIp: string | null;
+  signing: boolean;
+  createdAt: string;
+};
+
+/** A GPG public key a user uploaded for commit signing (#258). */
+export type GpgKey = {
+  id: string;
+  keyId: string;
+  fingerprint: string;
+  createdAt: string;
+};
+
+/** An alternate verified email address (#258). */
+export type EmailAddress = {
+  id: string;
+  email: string;
+  verified: boolean;
+};
+
+/** A security log row (#258). */
+export type SecurityEvent = {
+  id: string;
+  kind: string;
+  ip: string | null;
+  userAgent: string | null;
+  meta: string | null;
   createdAt: string;
 };
 

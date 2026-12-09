@@ -48,6 +48,8 @@ import { exploreRoutes } from "./routes/explore.js";
 import { accountRoutes } from "./routes/account.js";
 import { securityRoutes } from "./routes/security.js";
 import { userSettingsRoutes } from "./routes/user-settings.js";
+import { emailRoutes } from "./routes/account-emails.js";
+import { gpgKeyRoutes } from "./routes/account-gpg.js";
 import { activityRoutes } from "./routes/activity.js";
 import { registerBlockGuard } from "./blocks.js";
 import { registerFeatureGuard } from "./feature-guard.js";
@@ -225,6 +227,8 @@ export async function buildServer() {
   await app.register(accountRoutes);
   await app.register(securityRoutes);
   await app.register(userSettingsRoutes);
+  await app.register(emailRoutes);
+  await app.register(gpgKeyRoutes);
   await app.register(activityRoutes);
   await app.register(webhookRoutes);
   await app.register(ciRoutes);
