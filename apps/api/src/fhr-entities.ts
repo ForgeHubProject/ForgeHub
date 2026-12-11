@@ -73,12 +73,7 @@ export async function sceneEntities(
   return { handlerId: result.handlerId, entities: entitiesFromDiff(result.diff.changes) };
 }
 
-/**
- * Record a snapshot of a file's scene entities, for entity search. Returns its
- * id, or null when no official handler read the file — or, unless
- * `keepEmpty`, when the file holds no scene entities to search.
- */
-export async function ingestSceneSnapshot(input: {
+type SnapshotInput = {
   repoId: string;
   sourceFile: string;
   bytes: Buffer;
@@ -86,7 +81,42 @@ export async function ingestSceneSnapshot(input: {
   gitCommitSha: string | null;
   activeExts?: Set<string>;
   keepEmpty?: boolean;
-}): Promise<string | null> {
+};
+
+/**
+ * The file-at-a-commit snapshots being recorded right now, by repository,
+ * commit and file. Two pushes that reach the same commit (`main`, then a new
+ * branch from it) each ingest it in the background; without this, both could
+ * find no snapshot, both have the handler read the file, and both record it
+ * (#339). The second now waits for the first and gets its snapshot. The API is
+ * one process (HTTP and SSH pushes alike), so this sees every ingest.
+ *
+ * Not a unique key on Snapshot: Postgres and MySQL deployments apply the
+ * schema with `prisma db push` at boot, which refuses to add one without
+ * `--accept-data-loss`, so the upgrade would stop the server from starting.
+ */
+const inFlight = new Map<string, Promise<string | null>>();
+
+/**
+ * Record a snapshot of a file's scene entities, for entity search. Returns its
+ * id, or null when no official handler read the file — or, unless
+ * `keepEmpty`, when the file holds no scene entities to search.
+ *
+ * A file at a commit is recorded once: asked again, this returns the snapshot
+ * already there, or the one still being recorded.
+ */
+export async function ingestSceneSnapshot(input: SnapshotInput): Promise<string | null> {
+  const { repoId, sourceFile, gitCommitSha } = input;
+  if (!gitCommitSha) return recordSnapshot(input);
+  const key = JSON.stringify([repoId, gitCommitSha, sourceFile]);
+  const running = inFlight.get(key);
+  if (running) return running;
+  const run = recordSnapshot(input).finally(() => inFlight.delete(key));
+  inFlight.set(key, run);
+  return run;
+}
+
+async function recordSnapshot(input: SnapshotInput): Promise<string | null> {
   const { repoId, sourceFile, bytes, label, gitCommitSha } = input;
   if (gitCommitSha) {
     const existing = await prisma.snapshot.findFirst({
