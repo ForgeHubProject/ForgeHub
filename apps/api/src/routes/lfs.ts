@@ -39,17 +39,17 @@ import { findRepoForGit, parseRepoNameWithGitSuffix, resolveActorFromAuthHeader 
  * Spec: https://github.com/git-lfs/git-lfs/blob/main/docs/api/batch.md
  */
 
-const LFS_JSON = "application/vnd.git-lfs+json";
+export const LFS_JSON = "application/vnd.git-lfs+json";
 
 /** git-lfs asks about 100 objects at a time; far more than this isn't a client at work. */
 export const MAX_BATCH_OBJECTS = 1000;
 
 const LINK_REFUSED = "This object link isn't valid or has expired. Run the git command again.";
-const SSH_SIGN_IN_REFUSED = "This SSH sign-in isn't valid for this repository, or has expired. Run the git command again.";
+export const SSH_SIGN_IN_REFUSED = "This SSH sign-in isn't valid for this repository, or has expired. Run the git command again.";
 
-type RepoParams = { handle: string; repo: string };
+export type RepoParams = { handle: string; repo: string };
 type ObjectParams = RepoParams & { oid: string };
-type GitRepo = NonNullable<Awaited<ReturnType<typeof findRepoForGit>>>;
+export type GitRepo = NonNullable<Awaited<ReturnType<typeof findRepoForGit>>>;
 
 type Action = { href: string; header: Record<string, string>; expires_in: number };
 type ObjectAnswer = {
@@ -60,19 +60,19 @@ type ObjectAnswer = {
   error?: { code: number; message: string };
 };
 
-function sendError(reply: FastifyReply, status: number, message: string) {
+export function sendError(reply: FastifyReply, status: number, message: string) {
   return reply.status(status).header("Content-Type", LFS_JSON).send(JSON.stringify({ message }));
 }
 
-function askForCredentials(reply: FastifyReply) {
+export function askForCredentials(reply: FastifyReply) {
   reply.header("LFS-Authenticate", 'Basic realm="ForgeHub"');
   reply.header("WWW-Authenticate", 'Basic realm="ForgeHub"');
   return sendError(reply, 401, "Authentication required");
 }
 
-const turnedOff = (reply: FastifyReply) => sendError(reply, 501, "Git LFS is turned off on this server.");
+export const turnedOff = (reply: FastifyReply) => sendError(reply, 501, "Git LFS is turned off on this server.");
 
-async function repoFor(params: RepoParams): Promise<GitRepo | null> {
+export async function repoFor(params: RepoParams): Promise<GitRepo | null> {
   const name = parseRepoNameWithGitSuffix(params.repo);
   if (!name) return null;
   const repo = await findRepoForGit(params.handle, name);

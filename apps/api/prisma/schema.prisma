@@ -109,16 +109,15 @@ model User {
 
   // Linked GitHub account (#320).
   githubIdentity   GithubIdentity?
+  // Git LFS locks this person holds (#305).
+  lfsLocks         LfsLock[]
+
   // ─── Account settings (#258) ────────────────────────────────────────────────────
   // Additional verified email addresses. The single `email` column stays as the
   // primary; these are alternates a user can add, verify, and choose between.
   emailAddresses    EmailAddress[]
   // GPG public keys a user uploaded so their signed commits show "Verified".
   gpgKeys           GpgKey[]
-  // SSH keys flagged for signing (not transport): their `!` line in
-  // `~/.ssh/config` equivalent. Reuses SSHKey rows via a flag rather than a new
-  // table — a key is either a transport key or a signing key (or both), never two
-  // rows for one public key. `signingKeys` is the relation filtered to signing=true.
   // Security log (#258): sign-ins, key and token changes, 2FA changes. One row per
   // auditable event, kept for as long as the account exists.
   securityEvents    SecurityEvent[]
@@ -258,6 +257,8 @@ model Repo {
 
   // Git LFS objects this repository may download (#305): see RepoLfsObject.
   lfsObjects RepoLfsObject[]
+  // Paths someone has locked with Git LFS (#305): see LfsLock.
+  lfsLocks   LfsLock[]
 
   // Personal-repo name uniqueness is guaranteed by the globally-unique `storageKey`
   // (`<namespaceHandle>/<name>.git`, built from the OWNING handle). We drop the old
@@ -1693,6 +1694,23 @@ model RepoLfsObject {
 
   @@id([repoId, oid])
   @@index([oid])
+}
+
+// A Git LFS lock (#305): one person holds a path in a repository, and until they
+// let go nobody else pushes or commits a change to it. A lock covers every branch.
+model LfsLock {
+  id       String   @id @default(cuid())
+  repoId   String
+  // The locked file, from the repository's root, with forward slashes.
+  path     String
+  ownerId  String
+  lockedAt DateTime @default(now())
+
+  repo  Repo @relation(fields: [repoId], references: [id], onDelete: Cascade)
+  owner User @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+
+  @@unique([repoId, path])
+  @@index([ownerId])
 }
 
 // ─── Account settings: emails, GPG keys, security log (#258) ────────────────
