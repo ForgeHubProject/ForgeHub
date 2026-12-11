@@ -1,4 +1,4 @@
-import type { FastifyInstance, FastifyReply } from "fastify";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { canAdmin, canRead, canWrite, resolveRepo, type RepoAccessInput } from "../repo-access.js";
 import { hasScope } from "../scopes.js";
 import { lfsEnabled } from "../lfs/settings.js";
@@ -12,8 +12,12 @@ import {
   releaseLfsLock,
   type LockRow,
 } from "../lfs/locks.js";
+import { lfsMayRead, lfsUploadRefusal, type LfsActor } from "../lfs/access.js";
+import { lfsSshActor, lfsSshSignInFromHeader } from "../lfs/ssh.js";
 import { resolveActorFromAuthHeader, type ActorAuth } from "./git-http.js";
-import { LFS_JSON, askForCredentials, repoFor, sendError, turnedOff, type RepoParams } from "./lfs.js";
+import {
+  LFS_JSON, SSH_SIGN_IN_REFUSED, askForCredentials, repoFor, sendError, turnedOff, type GitRepo, type RepoParams,
+} from "./lfs.js";
 
 /**
  * Git LFS locks (#305), for the git-lfs client and for the website.
@@ -27,8 +31,11 @@ import { LFS_JSON, askForCredentials, repoFor, sendError, turnedOff, type RepoPa
  *   POST   /repos/:handle/:name/lfs/locks
  *   DELETE /repos/:handle/:name/lfs/locks/:id
  *
- * The client signs in as it does for the batch API. Locking and unlocking take
- * write access, as a push does; anyone who can read the repository sees its locks.
+ * The client signs in as it does for the batch API: git's credentials over
+ * HTTPS, or over SSH the sign-in git-lfs-authenticate gave it (an upload one to
+ * change locks). Locking and unlocking take write access, as a push does; anyone
+ * who can read the repository sees its locks. A deploy key holds none: it may
+ * list them and, if it can push, verify (all of them are someone else's).
  * What a lock stops is in lfs/locks.ts.
  *
  * Spec: https://github.com/git-lfs/git-lfs/blob/main/docs/api/locking.md
@@ -92,27 +99,52 @@ export async function lfsLockRoutes(app: FastifyInstance) {
   });
 
   /**
-   * The repository and the signed-in person for a client call that changes
-   * locks, or the reply already sent when there's none.
+   * Who a client call comes from: git's credentials over HTTPS, or over SSH the
+   * sign-in git-lfs-authenticate gave (`upload`: one that may change things).
    */
-  const writer = async (params: RepoParams, request: Parameters<typeof resolveActorFromAuthHeader>[1], reply: FastifyReply) => {
+  const clientActor = async (
+    repo: GitRepo,
+    request: FastifyRequest,
+    reply: FastifyReply,
+    upload: boolean,
+  ): Promise<{ actor?: LfsActor } | { sent: FastifyReply }> => {
+    const signIn = lfsSshSignInFromHeader(request.headers.authorization);
+    if (signIn === undefined) return { actor: await resolveActorFromAuthHeader(app, request) };
+    if (!signIn || signIn.repoId !== repo.id || (upload && signIn.operation !== "upload")) {
+      return { sent: sendError(reply, 403, SSH_SIGN_IN_REFUSED) };
+    }
+    const viaKey = await lfsSshActor(signIn);
+    if (!viaKey) return { sent: sendError(reply, 403, "The SSH key this sign-in was made with has been removed.") };
+    return { actor: viaKey };
+  };
+
+  /**
+   * The repository and who may change its locks (a person who can push, or for
+   * verify a deploy key that can), or the reply already sent when there's none.
+   */
+  const writer = async (params: RepoParams, request: FastifyRequest, reply: FastifyReply) => {
     if (!lfsEnabled()) return { sent: turnedOff(reply) };
     const repo = await repoFor(params);
     if (!repo) return { sent: sendError(reply, 404, "Repository not found") };
-    const actor = await resolveActorFromAuthHeader(app, request);
+    const got = await clientActor(repo, request, reply, true);
+    if ("sent" in got) return got;
+    const actor = got.actor;
     if (!actor) return { sent: askForCredentials(reply) };
-    if (!canRead(repo, actor.userId)) return { sent: sendError(reply, 404, "Repository not found") };
-    const refused = lockRefusal(repo, actor.userId, actor.scopes);
+    if (!(await lfsMayRead(repo, actor))) return { sent: sendError(reply, 404, "Repository not found") };
+    const refused = await lfsUploadRefusal(repo, actor);
     if (refused) return { sent: sendError(reply, 403, refused) };
     return { repo, actor };
   };
+  const NO_DEPLOY_KEYS = "A deploy key can't lock or unlock files: a lock belongs to a person.";
 
   app.post<{ Params: RepoParams }>("/git/:handle/:repo/info/lfs/locks", async (request, reply) => {
     const who = await writer(request.params, request, reply);
     if ("sent" in who) return who.sent;
+    const userId = who.actor.userId;
+    if (!userId) return sendError(reply, 403, NO_DEPLOY_KEYS);
     const path = lockPath((request.body as { path?: unknown } | undefined)?.path);
     if (!path) return sendError(reply, 422, "path must name a file from the repository's root.");
-    const result = await createLfsLock(who.repo.id, who.actor.userId, path);
+    const result = await createLfsLock(who.repo.id, userId, path);
     if ("existing" in result) {
       return sendLfs(reply, 409, { lock: lockJson(result.existing), message: alreadyLocked(result.existing) });
     }
@@ -125,9 +157,10 @@ export async function lfsLockRoutes(app: FastifyInstance) {
       if (!lfsEnabled()) return turnedOff(reply);
       const repo = await repoFor(request.params);
       if (!repo) return sendError(reply, 404, "Repository not found");
-      const actor = await resolveActorFromAuthHeader(app, request);
-      if (!canRead(repo, actor?.userId)) {
-        return actor ? sendError(reply, 404, "Repository not found") : askForCredentials(reply);
+      const got = await clientActor(repo, request, reply, false);
+      if ("sent" in got) return got.sent;
+      if (!(await lfsMayRead(repo, got.actor ?? {}))) {
+        return got.actor ? sendError(reply, 404, "Repository not found") : askForCredentials(reply);
       }
       const { path, id, cursor, limit: rawLimit } = request.query;
       const limit = pageSize(rawLimit);
@@ -166,10 +199,12 @@ export async function lfsLockRoutes(app: FastifyInstance) {
   app.post<{ Params: LockParams }>("/git/:handle/:repo/info/lfs/locks/:id/unlock", async (request, reply) => {
     const who = await writer(request.params, request, reply);
     if ("sent" in who) return who.sent;
+    const userId = who.actor.userId;
+    if (!userId) return sendError(reply, 403, NO_DEPLOY_KEYS);
     const lock = await findLfsLock(who.repo.id, request.params.id);
     if (!lock) return sendError(reply, 404, "Lock not found");
     const force = (request.body as { force?: unknown } | undefined)?.force === true;
-    const refused = unlockRefusal(who.repo, who.actor.userId, lock, force);
+    const refused = unlockRefusal(who.repo, userId, lock, force);
     if (refused) return sendError(reply, 403, refused);
     await releaseLfsLock(lock.id);
     return sendLfs(reply, 200, { lock: lockJson(lock) });

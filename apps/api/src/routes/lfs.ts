@@ -45,7 +45,7 @@ export const LFS_JSON = "application/vnd.git-lfs+json";
 export const MAX_BATCH_OBJECTS = 1000;
 
 const LINK_REFUSED = "This object link isn't valid or has expired. Run the git command again.";
-const SSH_SIGN_IN_REFUSED = "This SSH sign-in isn't valid for this repository, or has expired. Run the git command again.";
+export const SSH_SIGN_IN_REFUSED = "This SSH sign-in isn't valid for this repository, or has expired. Run the git command again.";
 
 export type RepoParams = { handle: string; repo: string };
 type ObjectParams = RepoParams & { oid: string };

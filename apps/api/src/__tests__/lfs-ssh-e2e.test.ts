@@ -41,6 +41,7 @@ const H = vi.hoisted(() => ({
   deployPub: "",
   objects: new Map<string, { oid: string; size: bigint }>(),
   links: new Set<string>(),
+  locks: [] as any[],
 }));
 
 const REPO = {
@@ -75,6 +76,32 @@ vi.mock("../prisma.js", () => ({
       findFirst: vi.fn(async ({ where }: any) => (where.name === "art" || where.id === "r-art" ? REPO : null)),
     },
     repoRedirect: { findUnique: vi.fn(async () => null) },
+    // Git LFS locks (lfs/locks.ts), in memory: a person's handle is their id here.
+    lfsLock: {
+      create: vi.fn(async ({ data }: any) => {
+        if (H.locks.some((l) => l.repoId === data.repoId && l.path === data.path)) throw Object.assign(new Error("taken"), { code: "P2002" });
+        const lock = { id: `lock-${H.locks.length + 1}`, lockedAt: new Date(), owner: { handle: data.ownerId }, ...data };
+        H.locks.push(lock);
+        return lock;
+      }),
+      findUnique: vi.fn(async ({ where }: any) =>
+        H.locks.find((l) => l.repoId === where.repoId_path.repoId && l.path === where.repoId_path.path) ?? null),
+      findFirst: vi.fn(async ({ where }: any) => H.locks.find((l) => l.repoId === where.repoId && l.id === where.id) ?? null),
+      findMany: vi.fn(async ({ where, take }: any) => {
+        const rows = H.locks
+          .filter((l) => l.repoId === where.repoId)
+          .filter((l) => where.path === undefined || l.path === where.path)
+          .filter((l) => where.id?.equals === undefined || l.id === where.id.equals)
+          .filter((l) => where.ownerId?.not === undefined || l.ownerId !== where.ownerId.not)
+          .sort((a, b) => a.id.localeCompare(b.id));
+        return take ? rows.slice(0, take) : rows;
+      }),
+      deleteMany: vi.fn(async ({ where }: any) => {
+        const before = H.locks.length;
+        H.locks = H.locks.filter((l) => l.id !== where.id);
+        return { count: before - H.locks.length };
+      }),
+    },
     lfsObject: {
       upsert: vi.fn(async ({ where, create }: any) => {
         if (!H.objects.has(where.oid)) H.objects.set(where.oid, create);
@@ -303,5 +330,26 @@ describe.skipIf(!HAVE_GIT_LFS)("Git LFS over SSH with the real git-lfs client", 
     const upload = await git(["lfs", "push", "origin", "main"], keys.deploy.path, clone);
     expect(upload.code).not.toBe(0);
     expect(upload.stderr).toMatch(/This deploy key is read-only/);
+  }, 60000);
+
+  it("locks and unlocks a file over SSH; a deploy key reads the locks but holds none", async () => {
+    const work = await tempDir("fh-lfs-ssh-lock-");
+    expect((await git(["clone", "-q", remote, work], keys.user.path)).code).toBe(0);
+
+    const locked = await git(["lfs", "lock", "lantern.glb"], keys.user.path, work);
+    expect(locked.code, locked.stderr).toBe(0);
+    expect(locked.stdout).toContain("Locked lantern.glb");
+    const listed = await git(["lfs", "locks"], keys.user.path, work);
+    expect(listed.stdout).toMatch(/lantern\.glb\s+alice\s+ID:lock-/);
+
+    // A deploy key reads the locks; it holds none and can't take one.
+    const deploy = await tempDir("fh-lfs-ssh-lock-deploy-");
+    expect((await git(["clone", "-q", remote, deploy], keys.deploy.path)).code).toBe(0);
+    expect((await git(["lfs", "locks"], keys.deploy.path, deploy)).stdout).toContain("lantern.glb");
+    expect((await git(["lfs", "lock", "README.md"], keys.deploy.path, deploy)).code).not.toBe(0);
+
+    const unlocked = await git(["lfs", "unlock", "lantern.glb"], keys.user.path, work);
+    expect(unlocked.code, unlocked.stderr).toBe(0);
+    expect(H.locks).toHaveLength(0);
   }, 60000);
 });
