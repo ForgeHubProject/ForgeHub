@@ -12,6 +12,7 @@ import {
   type BlobReadResult,
   type BlobStat,
 } from "../git-utils.js";
+import type { ByteRange } from "../http-range.js";
 import { lfsEnabled } from "./settings.js";
 import { LFS_POINTER_MAX_BYTES, couldBeLfsPointer, heldLfsSize, parseLfsPointer, type LfsPointer } from "./pointers.js";
 
@@ -164,17 +165,23 @@ export async function headBytes(repo: RepoFiles, stat: { oid: string; lfs: boole
  * The file's bytes as a stream, from git or the LFS store. `onFailure` fires
  * when the read fails partway (see openBlobStream for why that's out of band);
  * `stop` ends it early, for a client that's gone.
+ *
+ * `range` is only for a file in the LFS store, which sits on disk whole and can
+ * be read from any offset. git keeps a blob compressed, so a range of one would
+ * mean reading it from the start and throwing away everything before the range.
  */
 export function openFileStream(
   repo: RepoFiles,
   stat: { oid: string; lfs: boolean },
   onFailure: (reason: Error) => void,
+  range?: ByteRange,
 ): { stream: Readable; stop: () => void } {
   if (stat.lfs) {
-    const stream = createReadStream(lfsObjectPath(stat.oid));
+    const stream = createReadStream(lfsObjectPath(stat.oid), range);
     stream.once("error", onFailure);
     return { stream, stop: () => stream.destroy() };
   }
+  if (range) throw new Error("A file stored in git can only be read whole");
   const child = openBlobStream(repo.storageKey, stat.oid, onFailure);
   return { stream: child.stdout, stop: () => child.kill() };
 }
