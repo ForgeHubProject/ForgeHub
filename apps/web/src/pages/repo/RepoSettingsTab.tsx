@@ -4,8 +4,9 @@ import {
   addCollaborator, addDeployKey, addProtectedTag, Collaborator, createLabel, createWebhook, deleteBranchProtection, deleteDeployKey, deleteLabel, deleteRepo, deleteSocialPreview, deleteWebhook,
   fetchSocialPreview, getBranchProtection, getRepo, getTopics, listBranches, listCollaborators, listDeployKeys, listLabels, listProtectedTags, listWebhooks, listWebhookDeliveries,
   putBranchProtection, redeliverWebhookDelivery, removeCollaborator, removeProtectedTag, renameRepo, transferRepo, cancelTransfer, getPendingTransfer, updateLabel, updateRepo, updateRepoMergePolicy, updateTopics, updateWebhook,
-  uploadSocialPreview, type MergeMethod, type PendingTransfer,
+  uploadSocialPreview, getRepoLfsStorage, type MergeMethod, type PendingTransfer, type RepoLfsStorage,
 } from "../../api";
+import { formatBytes } from "../../lib/fileFacts";
 import { expiresIn } from "../../lib/expiresIn";
 import { UserSearchInput } from "../../components/UserSearchInput";
 import { ApiError, listLfsLocks, unlockLfsFile, type LfsLock } from "../../api";
@@ -1873,24 +1874,6 @@ function DeployKeysSection({ token, handle, repoName, isOwner }: {
 
 // ── Git LFS locks (#305) ──────────────────────────────────────────────────────
 
-function LfsLocksSection({ token, handle, repoName, isOwner }: { token: string; handle: string; repoName: string; isOwner: boolean }) {
-  return (
-    <div>
-      <SectionHeader
-        title="Git LFS"
-        description="Large files, such as models, Photoshop files and audio, kept in Git LFS instead of in the repository's history."
-      />
-      {isOwner ? (
-        <LfsLocksPanel token={token} handle={handle} repoName={repoName} />
-      ) : (
-        <p className="text-fh-sm text-fh-fg-muted rounded-md border border-fh-border bg-fh-surface px-4 py-3">
-          Only the repository's admins can manage its Git LFS settings.
-        </p>
-      )}
-    </div>
-  );
-}
-
 /** The repository's locked files, for an admin to see and unlock. */
 function LfsLocksPanel({ token, handle, repoName }: { token: string; handle: string; repoName: string }) {
   const [locks, setLocks] = useState<LfsLock[] | null>(null);
@@ -2434,6 +2417,121 @@ function MergePolicySection({
 
 // ── Main export ───────────────────────────────────────────────────────────────
 
+// ── Git LFS (#305) ────────────────────────────────────────────────────────────
+
+const plural = (n: number, one: string, many: string) => `${n.toLocaleString()} ${n === 1 ? one : many}`;
+/** A limit reads whole when it is: "1 GB", not "1.0 GB". */
+const formatLimit = (n: number) => formatBytes(n).replace(/\.0 /, " ");
+
+const notice = (text: string) => (
+  <p className="text-fh-sm text-fh-fg-muted rounded-md border border-fh-border bg-fh-surface px-4 py-3">{text}</p>
+);
+
+function LfsSection({ token, handle, repoName, isOwner }: { token: string; handle: string; repoName: string; isOwner: boolean }) {
+  const [storage, setStorage] = useState<RepoLfsStorage | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!isOwner) return;
+    getRepoLfsStorage(token, handle, repoName)
+      .then(setStorage)
+      .catch((err) => setError(err instanceof Error ? err.message : "Couldn't load this repository's storage"));
+  }, [token, handle, repoName, isOwner]);
+
+  const header = (
+    <SectionHeader
+      title="Git LFS"
+      description="Large files, such as models, Photoshop files and audio, kept in Git LFS instead of in the repository's history."
+    />
+  );
+  if (!isOwner) return <div>{header}{notice("Only the repository's admins can see its storage.")}</div>;
+  if (error) return <div>{header}{notice(error)}</div>;
+  if (!storage) {
+    return (
+      <div>
+        {header}
+        <div className="bg-fh-surface border border-fh-border rounded-md divide-y divide-fh-border" aria-busy="true">
+          {[0, 1, 2].map((i) => (
+            <div key={i} className="px-4 py-3"><Skeleton className="h-4 w-2/3" /></div>
+          ))}
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div data-testid="lfs-settings">
+      {header}
+      <LfsStorageView storage={storage} handle={handle} />
+      <div className="mt-8"><LfsLocksPanel token={token} handle={handle} repoName={repoName} /></div>
+    </div>
+  );
+}
+
+/** The storage numbers themselves, once loaded. */
+export function LfsStorageView({ storage, handle }: { storage: RepoLfsStorage; handle: string }) {
+  const { repo, owner } = storage;
+  const quotaBytes = owner.quotaBytes;
+  const pct = quotaBytes ? Math.min(100, (owner.bytes / quotaBytes) * 100) : 0;
+  return (
+    <>
+      {!storage.enabled && <div className="mb-4">{notice("Git LFS is turned off on this server: pushes of LFS files are refused.")}</div>}
+      <div className="bg-fh-surface border border-fh-border rounded-md">
+        <dl className="divide-y divide-fh-border">
+          <InfoRow label="This repository">
+            <span className="text-fh-fg">
+              {repo.objects === 0 ? "No files in Git LFS yet" : `${plural(repo.objects, "file", "files")} · ${formatBytes(repo.bytes)}`}
+            </span>
+            {repo.inheritedObjects > 0 && (
+              <p className="text-fh-sm mt-1">
+                {plural(repo.inheritedObjects, "file", "files")} ({formatBytes(repo.inheritedBytes)}) came with the fork: they're
+                shared with the repository this one was forked from, and don't count toward the storage below.
+              </p>
+            )}
+          </InfoRow>
+          <InfoRow label="Storage used">
+            {quotaBytes === null ? (
+              <span>
+                <span className="text-fh-fg">{formatBytes(owner.bytes)}</span> across {handle}'s repositories. This server sets no limit.
+              </span>
+            ) : (
+              <div>
+                <p>
+                  <span className="text-fh-fg">{formatBytes(owner.bytes)}</span> of {formatLimit(quotaBytes)} used across {handle}'s
+                  repositories
+                </p>
+                <div
+                  className="mt-2 h-2 max-w-sm rounded-full bg-fh-surface-muted overflow-hidden"
+                  role="progressbar"
+                  aria-label="Git LFS storage used"
+                  aria-valuenow={Math.round(pct)}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                >
+                  <div
+                    className={cx(
+                      "h-full rounded-full",
+                      pct >= 100 ? "bg-fh-danger-emphasis" : pct >= 80 ? "bg-fh-warning-emphasis" : "bg-fh-accent-emphasis",
+                    )}
+                    style={{ width: `${pct}%` }}
+                  />
+                </div>
+                {pct >= 100 && <p className="text-fh-sm text-fh-danger-fg mt-2">Full: pushes that add LFS files are refused until some are removed.</p>}
+              </div>
+            )}
+          </InfoRow>
+          <InfoRow label="Largest file">{formatLimit(storage.maxObjectBytes)}</InfoRow>
+        </dl>
+      </div>
+      <p className="text-fh-sm text-fh-fg-muted mt-3">
+        To keep a kind of file in Git LFS, run{" "}
+        <code className="font-mono text-fh-xs bg-fh-surface-muted rounded px-1.5 py-0.5">git lfs track "*.glb"</code> in a clone,
+        then commit and push as usual. A file no repository uses any more is deleted a day later.
+      </p>
+    </>
+  );
+}
+
 type SectionKey = "general" | "topics" | "collaborators" | "pulls" | "branches" | "tags" | "labels" | "webhooks" | "deploy-keys" | "lfs" | "danger";
 
 export function RepoSettingsTab({ token, handle, repoName, canAdmin }: Props) {
@@ -2516,7 +2614,7 @@ export function RepoSettingsTab({ token, handle, repoName, canAdmin }: Props) {
         {section === "labels" && <LabelsSection token={token} handle={handle} repoName={repoName} />}
         {section === "webhooks" && <WebhooksSection token={token} handle={handle} repoName={repoName} />}
         {section === "deploy-keys" && <DeployKeysSection token={token} handle={handle} repoName={repoName} isOwner={isOwner} />}
-        {section === "lfs" && <LfsLocksSection token={token} handle={handle} repoName={repoName} isOwner={isOwner} />}
+        {section === "lfs" && <LfsSection token={token} handle={handle} repoName={repoName} isOwner={isOwner} />}
         {section === "danger" && <DangerSection token={token} handle={handle} repoName={repoName} fullName={fullName} isOwner={isOwner} />}
       </div>
     </div>

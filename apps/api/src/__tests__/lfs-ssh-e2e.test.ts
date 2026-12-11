@@ -80,6 +80,8 @@ vi.mock("../prisma.js", () => ({
         if (!H.objects.has(where.oid)) H.objects.set(where.oid, create);
         return H.objects.get(where.oid);
       }),
+      // The upload claims the object before writing (#337): clears any orphan mark.
+      updateMany: vi.fn(async () => ({ count: 0 })),
     },
     repoLfsObject: {
       upsert: vi.fn(async ({ where }: any) => {

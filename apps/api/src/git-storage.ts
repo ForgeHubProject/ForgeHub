@@ -1,6 +1,6 @@
 import { promisify } from "node:util";
 import { execFile as execFileCb } from "node:child_process";
-import { access, mkdir, open, readFile, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
+import { access, mkdir, open, readFile, readdir, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import { createReadStream, createWriteStream, existsSync, type ReadStream } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { pipeline } from "node:stream/promises";
@@ -249,7 +249,7 @@ export class LfsContentMismatch extends Error {}
  */
 export async function writeLfsObject(oid: string, size: number, source: Readable): Promise<void> {
   const target = lfsObjectPath(oid);
-  const tmpDir = path.join(lfsRoot(), "tmp");
+  const tmpDir = lfsTmpDir();
   await mkdir(tmpDir, { recursive: true });
   const tmp = path.join(tmpDir, `${oid}.${randomUUID()}`);
   const hash = createHash("sha256");
@@ -293,6 +293,52 @@ export async function lfsObjectSize(oid: string): Promise<number | null> {
 /** The object's bytes, all of them or `start` to `end` inclusive. */
 export function openLfsObject(oid: string, range?: { start: number; end: number }): ReadStream {
   return createReadStream(lfsObjectPath(oid), range);
+}
+
+function lfsTmpDir(): string {
+  return path.join(lfsRoot(), "tmp");
+}
+
+/**
+ * Move a stored object out of its place before it is deleted (lfs/sweep.ts),
+ * so an upload of the same object that lands meanwhile is never the one
+ * removed. Returns where it went, or null when it wasn't on disk.
+ */
+export async function setLfsObjectAside(oid: string): Promise<string | null> {
+  await mkdir(lfsTmpDir(), { recursive: true });
+  const aside = path.join(lfsTmpDir(), `${oid}.sweep-${randomUUID()}`);
+  try {
+    await rename(lfsObjectPath(oid), aside);
+    return aside;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw err;
+  }
+}
+
+/** Put an object set aside back in its place: the bytes are the same whichever copy wins. */
+export async function restoreLfsObject(aside: string, oid: string): Promise<void> {
+  await rename(aside, lfsObjectPath(oid));
+}
+
+/** Delete uploads left unfinished (and objects set aside) since before `cutoff`. Returns how many. */
+export async function removeStaleLfsUploads(cutoff: Date): Promise<number> {
+  let names: string[];
+  try {
+    names = await readdir(lfsTmpDir());
+  } catch {
+    return 0;
+  }
+  let removed = 0;
+  for (const name of names) {
+    const file = path.join(lfsTmpDir(), name);
+    const info = await stat(file).catch(() => null);
+    if (info?.isFile() && info.mtime < cutoff) {
+      await rm(file, { force: true });
+      removed++;
+    }
+  }
+  return removed;
 }
 
 // ─── CI (Actions) storage (issue #86) ────────────────────────────────────────

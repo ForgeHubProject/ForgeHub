@@ -60,6 +60,7 @@ services:
       # Git LFS (#305): on (default) | off, and the largest file in bytes.
       FORGEHUB_LFS: "${FORGEHUB_LFS:-}"
       FORGEHUB_LFS_MAX_OBJECT_BYTES: "${FORGEHUB_LFS_MAX_OBJECT_BYTES:-}"
+      FORGEHUB_LFS_QUOTA_BYTES: "${FORGEHUB_LFS_QUOTA_BYTES:-}"
     ports:
       - "${WEB_PORT:-8080}:80"
       # SSH git transport: uncomment when FORGEHUB_SSH_PORT is set in .env.

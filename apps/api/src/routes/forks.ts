@@ -6,6 +6,7 @@ import { bareRepoPathFromKey, removeBareRepo } from "../git-storage.js";
 import { ingestCommitRange } from "../ingest.js";
 import { emitPushEvents, ZERO_SHA } from "../push-events.js";
 import { ensureImplicitWatch } from "../watch-service.js";
+import { inheritLfsObjects } from "../lfs/usage.js";
 import { randomBytes } from "node:crypto";
 
 /**
@@ -73,6 +74,11 @@ export async function forkRoutes(app: FastifyInstance) {
 
     // The fork's owner implicitly watches it at ALL (issue #88).
     await ensureImplicitWatch(fork.id, userId);
+    // It reads its parent's Git LFS files without a copy (#305). Should this fail,
+    // the fork still stands, and syncing it links them.
+    await inheritLfsObjects(fork.id, repo.id).catch((err) => {
+      request.log.warn({ err, forkId: fork.id }, "linking a new fork's Git LFS objects failed");
+    });
 
     const owner = await prisma.user.findUnique({ where: { id: userId }, select: { handle: true } });
 
@@ -136,6 +142,11 @@ export async function forkRoutes(app: FastifyInstance) {
     if (!parent.storageKey) return reply.status(400).send({ error: "Upstream has no git storage" });
 
     const result = await syncForkBranch(repo.storageKey, parent.storageKey);
+    // Whatever the sync brought, its Git LFS files come too (#305); this also mends
+    // a fork whose linking failed when it was made. The sync itself is done either way.
+    await inheritLfsObjects(repo.id, parent.id).catch((err) => {
+      request.log.warn({ err, forkId: repo.id }, "linking a synced fork's Git LFS objects failed");
+    });
 
     if (result.status === "fast-forwarded" && result.newSha) {
       const repoId = repo.id;
