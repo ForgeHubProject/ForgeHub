@@ -151,9 +151,22 @@ export async function searchRoutes(app: FastifyInstance) {
           take: 50,
         });
 
+        // A file at a commit is recorded once (ingestSceneSnapshot), but a
+        // race could record it twice before that was fixed (#339): list each
+        // entity of a file at a commit once. A design's snapshot has no commit
+        // and is its own.
+        const seen = new Set<string>();
+        const distinct = entities.filter((e) => {
+          if (!e.snapshot.gitCommitSha) return true;
+          const key = JSON.stringify([e.snapshot.repoId, e.snapshot.gitCommitSha, e.snapshot.sourceFile, e.path]);
+          if (seen.has(key)) return false;
+          seen.add(key);
+          return true;
+        });
+
         return {
           type: "entities",
-          results: entities.map((e) => ({
+          results: distinct.map((e) => ({
             id: e.id,
             name: e.name,
             kind: e.kind,

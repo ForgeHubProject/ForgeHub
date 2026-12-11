@@ -46,7 +46,8 @@ vi.mock("../fhr/official-handlers.js", () => ({
 
 import { prisma } from "../prisma.js";
 import { ingestCommitRange } from "../ingest.js";
-import { entitiesFromDiff, MAX_ENTITIES_PER_FILE } from "../fhr-entities.js";
+import { entitiesFromDiff, ingestSceneSnapshot, MAX_ENTITIES_PER_FILE } from "../fhr-entities.js";
+import { officialWasmDiff } from "../fhr/official-handlers.js";
 
 const execFile = promisify(execFileCb);
 const NULL_SHA = "0".repeat(40);
@@ -172,6 +173,78 @@ describe("ingestCommitRange", () => {
     });
     await expect(ingestCommitRange("repo-1", repoPath, NULL_SHA, sha)).resolves.toBeUndefined();
     expect(created().map((s) => s.sourceFile)).toEqual(["fine.glb"]);
+  });
+});
+
+// The database as far as these tests need it: a snapshot found once created.
+function recordSnapshots(): void {
+  const rows: Array<{ id: string; repoId: string; gitCommitSha: string | null; sourceFile: string }> = [];
+  vi.mocked(prisma.snapshot.findFirst).mockImplementation((async ({ where }: any) =>
+    rows.find((r) => r.repoId === where.repoId && r.gitCommitSha === where.gitCommitSha && r.sourceFile === where.sourceFile) ?? null) as never);
+  vi.mocked(prisma.snapshot.create).mockImplementation((async ({ data }: any) => {
+    const row = { id: `snap-${rows.length + 1}`, repoId: data.repoId, gitCommitSha: data.gitCommitSha, sourceFile: data.sourceFile };
+    rows.push(row);
+    return { id: row.id };
+  }) as never);
+}
+
+describe("a file at a commit is recorded once (#339)", () => {
+  const ship = scene({ nodes: [["Hull"]] });
+  const input = (over: Partial<Parameters<typeof ingestSceneSnapshot>[0]> = {}) => ({
+    repoId: "repo-1", sourceFile: "ship.glb", bytes: ship, label: "Add the ship", gitCommitSha: "c".repeat(40), ...over,
+  });
+
+  it("when two ingests ask for it at once: one handler read, one snapshot, both get its id", async () => {
+    recordSnapshots();
+    const ids = await Promise.all([ingestSceneSnapshot(input()), ingestSceneSnapshot(input())]);
+    expect(officialDiffs).toHaveLength(1);
+    expect(created()).toHaveLength(1);
+    expect(ids).toEqual(["snap-1", "snap-1"]);
+    // And afterwards, from the database.
+    expect(await ingestSceneSnapshot(input())).toBe("snap-1");
+    expect(created()).toHaveLength(1);
+  });
+
+  it("when main and then a new branch from it are pushed back to back", async () => {
+    recordSnapshots();
+    await init(".glb\n");
+    const first = await commit({ "ship.glb": ship }, "Add the ship");
+    const second = await commit({ "ship.glb": scene({ nodes: [["Hull"], ["Mast", "Hull"]] }) }, "Add a mast");
+    // Long enough a read that both pushes' ingests reach the first commit before
+    // either records it, as a 9 MB model did.
+    const read = vi.mocked(officialWasmDiff).getMockImplementation()!;
+    vi.mocked(officialWasmDiff).mockImplementation(async (...args) => {
+      await new Promise((r) => setTimeout(r, 300));
+      return read(...args);
+    });
+    await Promise.all([
+      ingestCommitRange("repo-1", repoPath, NULL_SHA, first),
+      ingestCommitRange("repo-1", repoPath, NULL_SHA, second),
+    ]);
+    vi.mocked(officialWasmDiff).mockImplementation(read);
+    expect(created().map((s) => `${s.sourceFile}@${s.gitCommitSha === first ? 1 : 2}`)).toEqual(["ship.glb@1", "ship.glb@2"]);
+    expect(officialDiffs).toHaveLength(2);
+  });
+
+  it("keeps different files, commits and repositories apart, and a design's snapshot (no commit) is its own", async () => {
+    recordSnapshots();
+    await Promise.all([
+      ingestSceneSnapshot(input()),
+      ingestSceneSnapshot(input({ sourceFile: "boat.glb" })),
+      ingestSceneSnapshot(input({ gitCommitSha: "d".repeat(40) })),
+      ingestSceneSnapshot(input({ repoId: "repo-2" })),
+      ingestSceneSnapshot(input({ gitCommitSha: null })),
+      ingestSceneSnapshot(input({ gitCommitSha: null })),
+    ]);
+    expect(created()).toHaveLength(6);
+  });
+
+  it("lets a failed read fail both callers, and the next ask try again", async () => {
+    recordSnapshots();
+    vi.mocked(prisma.snapshot.create).mockRejectedValueOnce(new Error("database is locked"));
+    const both = await Promise.allSettled([ingestSceneSnapshot(input()), ingestSceneSnapshot(input())]);
+    expect(both.map((r) => r.status)).toEqual(["rejected", "rejected"]);
+    expect(await ingestSceneSnapshot(input())).toBe("snap-1");
   });
 });
 
