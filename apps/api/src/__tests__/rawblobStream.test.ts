@@ -208,6 +208,19 @@ describe("GET /rawblob — streamed, no size ceiling", () => {
     expect(res.headers["set-cookie"]).toBeUndefined();
   });
 
+  it("answers a Range on a blob kept in git with the whole blob, since git can't seek into one", async () => {
+    // Serving the last few bytes would mean git reading all 26 MiB to reach
+    // them, for each request: a client could keep the server busy at almost no
+    // cost of its own. A file kept in Git LFS does get ranges (lfs-files suite).
+    const { res } = await open(url("big.bin", headSha), { headers: { range: `bytes=${LARGE_BYTES - 10}-` } });
+    const body = await drain(res);
+    expect(res.statusCode).toBe(200);
+    expect(res.headers["accept-ranges"]).toBe("none");
+    expect(res.headers["content-range"]).toBeUndefined();
+    expect(res.headers["content-length"]).toBe(String(LARGE_BYTES));
+    expect(sha256(body)).toBe(sha256(big));
+  }, 60_000);
+
   it("does NOT claim immutability when the URL names a ref instead of a commit", async () => {
     // The same URL shape accepts a branch name, and a branch moves — so the
     // bytes behind that URL can change and `immutable` would be a lie. The oid

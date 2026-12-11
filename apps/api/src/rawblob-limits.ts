@@ -30,8 +30,9 @@
  *    survived — the rate is buffer-dependent and another host put the floor
  *    lower, so treat the numbers as indicative of the shape, not as constants.
  *    Below whatever the floor is, a large blob can never be fetched, every retry
- *    dies at the same offset, and `Accept-Ranges: none` means it cannot be
- *    resumed — a size ceiling for slow links wearing a different hat, which is
+ *    dies at the same offset, and a file kept in git (`Accept-Ranges: none`;
+ *    only Git LFS files take ranges) cannot be resumed — a size ceiling for
+ *    slow links wearing a different hat, which is
  *    precisely what this route must not have.
  * 2. **Arming it leaked the connection reaper API-wide.** Restoring the previous
  *    socket timeout on response close cancelled the `setTimeout(keepAliveTimeout)`

@@ -218,6 +218,77 @@ describe("routes, through LFS pointers", () => {
     expect(off.body).toBe(pointer(MODEL));
   });
 
+  it("/rawblob answers a Range for a file in LFS, which it can read from any offset", async () => {
+    const at = `/repos/acme/art/rawblob?path=notes/lantern.md&sha=${first}`;
+    const etag = `"${sha256(NOTES)}"`;
+    const ranged = (range: string, headers: Record<string, string> = {}, method: "GET" | "HEAD" = "GET") =>
+      app.inject({ method, url: at, headers: { range, ...headers } });
+
+    expect((await app.inject({ method: "HEAD", url: at })).headers["accept-ranges"]).toBe("bytes");
+
+    // The notes repeat every 49 bytes, so a piece read from the wrong offset shows.
+    const middle = await ranged("bytes=100-160");
+    expect(middle.statusCode).toBe(206);
+    expect(middle.rawPayload.equals(NOTES.subarray(100, 161))).toBe(true);
+    expect(middle.headers["content-range"]).toBe(`bytes 100-160/${NOTES.length}`);
+    expect(middle.headers["content-length"]).toBe("61");
+    expect(middle.headers["etag"]).toBe(etag);
+    expect(middle.headers["accept-ranges"]).toBe("bytes");
+
+    // A resumed download: the rest, from where it stopped, of the same file.
+    const rest = await ranged(`bytes=${NOTES.length - 30}-`, { "if-range": etag });
+    expect(rest.statusCode).toBe(206);
+    expect(rest.rawPayload.equals(NOTES.subarray(-30))).toBe(true);
+    expect((await ranged("bytes=-10")).rawPayload.equals(NOTES.subarray(-10))).toBe(true);
+
+    // The file changed since that download started: all of it, not a piece of
+    // the new one spliced onto the old.
+    const changed = await ranged("bytes=100-", { "if-range": `"${"0".repeat(64)}"` });
+    expect(changed.statusCode).toBe(200);
+    expect(changed.rawPayload.equals(NOTES)).toBe(true);
+
+    const past = await ranged(`bytes=${NOTES.length}-`);
+    expect(past.statusCode).toBe(416);
+    expect(past.headers["content-range"]).toBe(`bytes */${NOTES.length}`);
+    // Unless the file changed, in which case the range doesn't apply at all.
+    expect((await ranged(`bytes=${NOTES.length}-`, { "if-range": '"other"' })).statusCode).toBe(200);
+
+    // Several ranges at once get the whole file, which a server may always send.
+    const several = await ranged("bytes=0-1,5-6");
+    expect(several.statusCode).toBe(200);
+    expect(several.rawPayload.equals(NOTES)).toBe(true);
+
+    // A range is for GET; a HEAD describes the whole file.
+    const head = await ranged("bytes=0-9", {}, "HEAD");
+    expect(head.statusCode).toBe(200);
+    expect(head.headers["content-length"]).toBe(String(NOTES.length));
+    expect(head.headers["content-range"]).toBeUndefined();
+
+    // A cached copy is still current: 304 before any range is looked at.
+    expect((await ranged("bytes=0-9", { "if-none-match": etag })).statusCode).toBe(304);
+
+    // An operator's size ceiling covers the file's pieces too, or a client could
+    // fetch an over-limit file a range at a time.
+    process.env["FORGEHUB_RAWBLOB_MAX_BYTES"] = "100";
+    try {
+      expect((await ranged("bytes=0-9")).statusCode).toBe(413);
+    } finally {
+      delete process.env["FORGEHUB_RAWBLOB_MAX_BYTES"];
+    }
+  });
+
+  it("/rawblob sends a file kept in git whole, Range or not, and says it can't do ranges", async () => {
+    const res = await app.inject({
+      method: "GET",
+      url: `/repos/acme/art/rawblob?path=plain.txt&sha=${first}`,
+      headers: { range: "bytes=0-3" },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toBe("just text\n");
+    expect(res.headers["accept-ranges"]).toBe("none");
+    expect(res.headers["content-range"]).toBeUndefined();
+  });
+
   it("/blob-meta describes the object and says it's in LFS", async () => {
     const res = await get("blob-meta?ref=main&path=models/lantern.glb");
     expect(res.json()).toMatchObject({

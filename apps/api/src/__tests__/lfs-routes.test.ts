@@ -74,7 +74,7 @@ import { hashToken } from "../tokens.js";
 import { lfsObjectPath, writeLfsObject } from "../git-storage.js";
 import { signLfsLink, verifyLfsLink, type LfsLink } from "../lfs/links.js";
 import { signLfsSshSignIn, verifyLfsSshSignIn, type LfsSshSignIn } from "../lfs/ssh.js";
-import { MAX_BATCH_OBJECTS, parseRange } from "../routes/lfs.js";
+import { MAX_BATCH_OBJECTS } from "../routes/lfs.js";
 
 const LFS = "application/vnd.git-lfs+json";
 const sha256 = (data: Buffer) => createHash("sha256").update(data).digest("hex");
@@ -521,21 +521,6 @@ describe("LFS with an SSH sign-in (git-lfs-authenticate)", () => {
     const write = await batch("alice/art", upload(one(TEXTURE)), guest("r-art", "upload"));
     expect(write.statusCode).toBe(403);
     expect(write.json().message).toBe("Write access denied");
-  });
-});
-
-describe("parseRange", () => {
-  it("reads one range, and leaves the rest to a whole answer", () => {
-    expect(parseRange(undefined, 100)).toBeNull();
-    expect(parseRange("bytes=0-0", 100)).toEqual({ start: 0, end: 0 });
-    expect(parseRange("bytes=90-200", 100)).toEqual({ start: 90, end: 99 });
-    expect(parseRange("bytes=-10", 100)).toEqual({ start: 90, end: 99 });
-    expect(parseRange("bytes=-500", 100)).toEqual({ start: 0, end: 99 });
-    expect(parseRange("bytes=0-1,5-6", 100)).toBeNull();
-    expect(parseRange("items=0-1", 100)).toBeNull();
-    expect(parseRange("bytes=100-", 100)).toBe("unsatisfiable");
-    expect(parseRange("bytes=9-3", 100)).toBe("unsatisfiable");
-    expect(parseRange("bytes=-0", 100)).toBe("unsatisfiable");
   });
 });
 

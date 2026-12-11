@@ -13,6 +13,7 @@ import { LFS_LINK_SECONDS, lfsLinkFromHeader, signLfsLink, type LfsLink, type Lf
 import { lfsMayRead, lfsUploadRefusal, type LfsActor } from "../lfs/access.js";
 import { lfsSshActor, lfsSshSignInFromHeader } from "../lfs/ssh.js";
 import { findRepoForGit, parseRepoNameWithGitSuffix, resolveActorFromAuthHeader } from "./git-http.js";
+import { parseRange } from "../http-range.js";
 
 /**
  * Git LFS over HTTPS (#305): the batch API and the basic transfer, at
@@ -119,32 +120,6 @@ async function quotaRefusals(
     );
   }
   return refusals;
-}
-
-/**
- * A single `bytes=` range, which git-lfs sends to resume a download. null means
- * the whole object: no range, or one this doesn't serve (several at once).
- */
-export function parseRange(
-  header: string | undefined,
-  size: number,
-): { start: number; end: number } | "unsatisfiable" | null {
-  const m = header ? /^bytes=(\d*)-(\d*)$/.exec(header.trim()) : null;
-  if (!m || (m[1] === "" && m[2] === "")) return null;
-  let start: number;
-  let end: number;
-  if (m[1] === "") {
-    // The last N bytes.
-    const n = Number(m[2]);
-    if (n === 0) return "unsatisfiable";
-    start = Math.max(0, size - n);
-    end = size - 1;
-  } else {
-    start = Number(m[1]);
-    end = m[2] === "" ? size - 1 : Math.min(Number(m[2]), size - 1);
-  }
-  if (start >= size || start > end) return "unsatisfiable";
-  return { start, end };
 }
 
 export async function lfsRoutes(app: FastifyInstance) {
