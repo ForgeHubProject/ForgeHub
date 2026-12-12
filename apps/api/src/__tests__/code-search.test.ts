@@ -324,6 +324,15 @@ describe("GET /search?type=entities", () => {
     expect(JSON.stringify(repoScope)).toContain("PUBLIC");
   });
 
+  it("lists an entity of a file at a commit once, even if a race recorded that file twice (#339)", async () => {
+    const twice = { ...ENTITY_ROW, id: "ent-2", snapshot: { ...ENTITY_ROW.snapshot, id: "snap-2" } };
+    const laterCommit = { ...ENTITY_ROW, id: "ent-3", snapshot: { ...ENTITY_ROW.snapshot, id: "snap-3", gitCommitSha: "b".repeat(40) } };
+    const design = (id: string) => ({ ...ENTITY_ROW, id, snapshot: { ...ENTITY_ROW.snapshot, id: `snap-${id}`, gitCommitSha: null } });
+    asMock(prisma.entity.findMany).mockResolvedValue([ENTITY_ROW, twice, laterCommit, design("d1"), design("d2")]);
+    const res = await app.inject({ method: "GET", url: "/search?type=entities&q=landing_gear" });
+    expect(res.json().results.map((r: { id: string }) => r.id)).toEqual(["ent-1", "ent-3", "d1", "d2"]);
+  });
+
   it("scopes to owner + collaborators for an authenticated viewer", async () => {
     asMock(prisma.entity.findMany).mockResolvedValue([]);
     const token = await app.jwt.sign({ sub: "user-9" });
