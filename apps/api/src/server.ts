@@ -19,6 +19,7 @@ import { handlerWasmRoutes } from "./routes/handler-wasm.js";
 import { devUiRoutes } from "./routes/dev-ui.js";
 import { forkRoutes } from "./routes/forks.js";
 import { gitHttpRoutes } from "./routes/git-http.js";
+import { lfsLockRoutes } from "./routes/lfs-locks.js";
 import { startLfsSweep } from "./lfs/sweep.js";
 import { issueRoutes } from "./routes/issues.js";
 import { designRoutes } from "./routes/designs.js";
@@ -241,6 +242,7 @@ export async function buildServer() {
   await app.register(gitHttpRoutes);
   // Git LFS beside it (#305): /git/<owner>/<repo>.git/info/lfs.
   await app.register(lfsRoutes);
+  await app.register(lfsLockRoutes);
 
   // Profiles (issue #115) — registered last so its new /users/* routes sit after
   // the auth surfaces they extend.

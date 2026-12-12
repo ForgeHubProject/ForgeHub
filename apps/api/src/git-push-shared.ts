@@ -10,6 +10,7 @@ import { resetViewedFilesForPush } from "./pull-file-views.js";
 import { installPreReceiveHook } from "./git-hooks.js";
 import { syncProtectionConfig } from "./branch-protection.js";
 import { syncProtectedTagsConfig } from "./protected-tags.js";
+import { syncLfsLocksConfig } from "./lfs/locks.js";
 import { markFormatsStale } from "./repo-formats.js";
 import { recordRefUpdates } from "./activity-log.js";
 
@@ -46,6 +47,14 @@ export async function snapshotHeadShas(repoPath: string): Promise<Map<string, st
   return shas;
 }
 
+/** receive-pack's environment: whose push it is, for the pre-receive hook's Git LFS lock check. */
+export function pusherEnv(userId: string | undefined): NodeJS.ProcessEnv {
+  const env = { ...process.env };
+  delete env["FORGEHUB_PUSHER_ID"];
+  if (userId) env["FORGEHUB_PUSHER_ID"] = userId;
+  return env;
+}
+
 /**
  * Ensure the branch-protection pre-receive hook is installed and its rules file
  * reflects current DB policy, BEFORE the pack is accepted. Backfills repos that
@@ -61,6 +70,7 @@ export async function preparePushProtection(
   await installPreReceiveHook(repoPath).catch((err) => app.log.error({ err }, "installPreReceiveHook (push)"));
   await syncProtectionConfig(repoId, storageKey).catch((err) => app.log.error({ err }, "syncProtectionConfig (push)"));
   await syncProtectedTagsConfig(repoId, storageKey).catch((err) => app.log.error({ err }, "syncProtectedTagsConfig (push)"));
+  await syncLfsLocksConfig(repoId, storageKey).catch((err) => app.log.error({ err }, "syncLfsLocksConfig (push)"));
 }
 
 /**

@@ -15,6 +15,9 @@ export const PROTECTION_CONFIG_BASENAME = "forgehub-protection";
 /** Basename of the protected-tags rules file the pre-receive hook consumes (in $GIT_DIR). */
 export const PROTECTED_TAGS_CONFIG_BASENAME = "forgehub-protected-tags";
 
+/** Basename of the Git LFS locks file the pre-receive hook consumes (in $GIT_DIR); see lfs/locks.ts. */
+export const LFS_LOCKS_CONFIG_BASENAME = "forgehub-lfs-locks";
+
 /**
  * POSIX-sh pre-receive hook. Dependency-free (no node/jq) so it starts fast on
  * every push. `FORGEHUB_INTERNAL_PUSH=1` bypasses it — sanctioned server-side
@@ -22,25 +25,57 @@ export const PROTECTED_TAGS_CONFIG_BASENAME = "forgehub-protected-tags";
  * the pushed objects are visible in the hook's quarantine, so the new SHA
  * resolves even though refs haven't moved yet.
  *
- * Enforces two policies from files next to the git dir (both optional):
+ * Enforces three policies from files next to the git dir (all optional):
  *  - branch protection ("${PROTECTION_CONFIG_BASENAME}", issue #85): rejects direct
  *    pushes, force-pushes, and deletions of protected branches;
  *  - tag protection ("${PROTECTED_TAGS_CONFIG_BASENAME}", issue #117): rejects
  *    deletion or overwrite/move of a tag matching a protected glob pattern, while
- *    still allowing brand-new matching tags (so releases keep working).
+ *    still allowing brand-new matching tags (so releases keep working);
+ *  - Git LFS locks ("${LFS_LOCKS_CONFIG_BASENAME}", #305): rejects new commits that
+ *    change a path someone other than the pusher has locked. The pusher's user id
+ *    comes in FORGEHUB_PUSHER_ID (unset for a deploy key, which holds no locks).
+ *    "New" is what no ref reached before the push (`--not --all`), so moving a
+ *    branch onto commits the server already had isn't checked again.
  */
 const PRE_RECEIVE_HOOK = `#!/bin/sh
 # ForgeHub protection — pre-receive hook. Managed by ForgeHub; do not edit.
 # Branch rules: "${PROTECTION_CONFIG_BASENAME}" (one "<branch> <flags>" line; flags = pr,force).
 # Tag rules:    "${PROTECTED_TAGS_CONFIG_BASENAME}" (one "<glob-pattern>" line; * wildcard).
+# LFS locks:    "${LFS_LOCKS_CONFIG_BASENAME}" (one "<owner id><TAB><owner handle><TAB><path>" line).
 [ "$FORGEHUB_INTERNAL_PUSH" = "1" ] && exit 0
 GITDIR=$(git rev-parse --git-dir 2>/dev/null) || GITDIR=.
 CONF="$GITDIR/${PROTECTION_CONFIG_BASENAME}"
 TAGCONF="$GITDIR/${PROTECTED_TAGS_CONFIG_BASENAME}"
-[ -f "$CONF" ] || [ -f "$TAGCONF" ] || exit 0
+LOCKCONF="$GITDIR/${LFS_LOCKS_CONFIG_BASENAME}"
+[ -f "$CONF" ] || [ -f "$TAGCONF" ] || [ -f "$LOCKCONF" ] || exit 0
 ZERO=0000000000000000000000000000000000000000
+TAB=$(printf '\\t')
+# The paths someone other than the pusher has locked, as this script's arguments.
+set --
+if [ -f "$LOCKCONF" ]; then
+  while IFS= read -r line; do
+    [ -n "$FORGEHUB_PUSHER_ID" ] && [ "\${line%%"$TAB"*}" = "$FORGEHUB_PUSHER_ID" ] && continue
+    rest=\${line#*"$TAB"}
+    set -- "$@" "\${rest#*"$TAB"}"
+  done < "$LOCKCONF"
+fi
 rc=0
 while read -r oldsha newsha ref; do
+  # Git LFS locks: no new commit may change a path someone else has locked.
+  if [ $# -gt 0 ] && [ "$newsha" != "$ZERO" ]; then
+    hits=$(git --literal-pathspecs -c core.quotePath=false log --format= --name-only --no-renames "$newsha" --not --all -- "$@" | sort -u)
+    if [ -n "$hits" ]; then
+      printf '%s\\n' "$hits" | while IFS= read -r p; do
+        who=someone
+        while IFS= read -r line; do
+          rest=\${line#*"$TAB"}
+          [ "\${rest#*"$TAB"}" = "$p" ] && who="@\${rest%%"$TAB"*}"
+        done < "$LOCKCONF"
+        printf 'Git LFS lock: "%s" is locked by %s. Only they can push changes to it until it is unlocked (git lfs locks lists the locks).\\n' "$p" "$who" >&2
+      done
+      rc=1; continue
+    fi
+  fi
   case "$ref" in
     refs/heads/*)
       [ -f "$CONF" ] || continue

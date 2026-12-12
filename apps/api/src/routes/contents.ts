@@ -4,7 +4,8 @@ import { canRead, canWrite, resolveRepo } from "../repo-access.js";
 import { bareRepoPathFromKey } from "../git-storage.js";
 import { runPostReceiveEffects, snapshotHeadShas } from "../git-push-shared.js";
 import { resolveActorIdentity } from "../pull-merge.js";
-import { commitChanges, type FileChange } from "../web-commit.js";
+import { cleanPath, commitChanges, type FileChange } from "../web-commit.js";
+import { lockedMessage, locksHeldByOthers } from "../lfs/locks.js";
 
 /** GitHub's web limits: 25 MiB a file; we cap one commit at 50 MiB and 100 changes. */
 const FILE_LIMIT = 25 * 1024 * 1024;
@@ -96,6 +97,17 @@ export async function contentRoutes(app: FastifyInstance) {
           error: `"${target}" is protected: changes go through a pull request. Commit to a new branch instead.`,
           protection: true,
         });
+      }
+
+      // Git LFS locks (#305): the pre-receive hook doesn't see this commit either,
+      // so a file someone else has locked (or a folder holding one) is refused here.
+      const touched = changes
+        .flatMap((c) => ("from" in c ? [c.path, c.from] : [c.path]))
+        .map(cleanPath)
+        .filter((p): p is string => p !== null);
+      const locked = await locksHeldByOthers(repo.id, userId, touched);
+      if (locked.length > 0) {
+        return reply.status(423).send({ error: lockedMessage(locked), locked: locked.map((l) => l.path) });
       }
 
       const repoPath = bareRepoPathFromKey(repo.storageKey);

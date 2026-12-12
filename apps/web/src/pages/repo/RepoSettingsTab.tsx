@@ -9,6 +9,7 @@ import {
 import { formatBytes } from "../../lib/fileFacts";
 import { expiresIn } from "../../lib/expiresIn";
 import { UserSearchInput } from "../../components/UserSearchInput";
+import { ApiError, listLfsLocks, unlockLfsFile, type LfsLock } from "../../api";
 import type {
   BranchInfo, BranchProtectionRules, DeployKey, Label, ProtectedTag, Repo, SearchUserResult, User, Webhook, WebhookDelivery, WebhookEvent,
 } from "../../types";
@@ -1871,6 +1872,125 @@ function DeployKeysSection({ token, handle, repoName, isOwner }: {
   );
 }
 
+// ── Git LFS locks (#305) ──────────────────────────────────────────────────────
+
+/** The repository's locked files, for an admin to see and unlock. */
+function LfsLocksPanel({ token, handle, repoName }: { token: string; handle: string; repoName: string }) {
+  const [locks, setLocks] = useState<LfsLock[] | null>(null);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [pending, setPending] = useState<LfsLock | null>(null);
+  const [unlocking, setUnlocking] = useState(false);
+  const { toast } = useToast();
+
+  useEffect(() => {
+    listLfsLocks(token, handle, repoName)
+      .then((d) => { setLocks(d.locks); setNextCursor(d.nextCursor); })
+      .catch((err) => setError(
+        err instanceof ApiError && err.status === 404 ? "Git LFS is turned off on this server." : err instanceof Error ? err.message : "Couldn't load the locks",
+      ));
+  }, [token, handle, repoName]);
+
+  async function loadMore() {
+    if (!nextCursor) return;
+    try {
+      const d = await listLfsLocks(token, handle, repoName, { cursor: nextCursor });
+      setLocks((prev) => [...(prev ?? []), ...d.locks]);
+      setNextCursor(d.nextCursor);
+    } catch (err) {
+      toast(err instanceof Error ? err.message : "Couldn't load more locks", { tone: "danger" });
+    }
+  }
+
+  async function unlock() {
+    if (!pending) return;
+    setUnlocking(true);
+    try {
+      await unlockLfsFile(token, handle, repoName, pending.id);
+      setLocks((prev) => (prev ?? []).filter((l) => l.id !== pending.id));
+      toast(`Unlocked ${pending.path}`, { tone: "success" });
+      setPending(null);
+    } catch (err) {
+      toast(err instanceof Error ? err.message : "Couldn't unlock the file", { tone: "danger" });
+    } finally {
+      setUnlocking(false);
+    }
+  }
+
+  return (
+    <div data-testid="lfs-locks">
+      {error ? (
+        <p className="text-fh-sm text-fh-fg-muted rounded-md border border-fh-border bg-fh-surface px-4 py-3">{error}</p>
+      ) : locks === null ? (
+        <div className="bg-fh-surface border border-fh-border rounded-md divide-y divide-fh-border" aria-busy="true">
+          {[0, 1].map((i) => <div key={i} className="px-4 py-3"><Skeleton className="h-4 w-2/3" /></div>)}
+        </div>
+      ) : (
+        <LfsLocksView locks={locks} more={!!nextCursor} onMore={() => void loadMore()} onUnlock={setPending} />
+      )}
+      {pending && (
+        <ConfirmDialog
+          title={`Unlock ${pending.path}?`}
+          message={pending.mine ? <>Unlock your lock on this file? Anyone who can write to the repository can change it again.</> : (
+            <>
+              @{pending.owner.handle} locked this file <RelativeTime date={pending.lockedAt} />. Unlocking it lets anyone who can
+              write to this repository change it again, and @{pending.owner.handle} could lose work they haven&apos;t pushed yet.
+            </>
+          )}
+          confirmLabel="Unlock"
+          loading={unlocking}
+          onConfirm={() => void unlock()}
+          onCancel={() => setPending(null)}
+        />
+      )}
+    </div>
+  );
+}
+
+/** The list itself: each locked file, who holds it and since when. */
+export function LfsLocksView({ locks, more, onMore, onUnlock }: {
+  locks: LfsLock[];
+  more: boolean;
+  onMore: () => void;
+  onUnlock: (lock: LfsLock) => void;
+}) {
+  return (
+    <>
+      <h3 className="text-fh-base font-semibold text-fh-fg mb-1">Locked files</h3>
+      <p className="text-fh-sm text-fh-fg-muted mb-3">
+        A locked file can only be changed by the person who locked it, on every branch, until it&apos;s unlocked. People lock a file
+        from its page, or with{" "}
+        <code className="font-mono text-fh-xs bg-fh-surface-muted rounded px-1.5 py-0.5">git lfs lock &lt;path&gt;</code>.
+      </p>
+      {locks.length === 0 ? (
+        <div className="bg-fh-surface border border-fh-border rounded-md">
+          <EmptyState icon={<Icon path={DATABASE} size={28} />} title="No locked files" description="Nobody holds a lock in this repository." />
+        </div>
+      ) : (
+        <div className="bg-fh-surface border border-fh-border rounded-md divide-y divide-fh-border">
+          {locks.map((l) => (
+            <div key={l.id} className="flex items-center gap-3 px-4 py-3">
+              <div className="min-w-0 flex-1">
+                <p className="font-mono text-fh-sm text-fh-fg break-all">{l.path}</p>
+                <p className="text-fh-xs text-fh-fg-muted mt-1">
+                  Locked by <a href={`/${l.owner.handle}`} className="font-semibold text-fh-fg hover:underline">@{l.owner.handle}</a>
+                  {l.mine && " (you)"} <RelativeTime date={l.lockedAt} />
+                </p>
+              </div>
+              {l.canUnlock && <Button variant="danger" size="sm" onClick={() => onUnlock(l)}>Unlock</Button>}
+            </div>
+          ))}
+        </div>
+      )}
+      {more && (
+        <div className="mt-3">
+          <Button variant="default" size="sm" onClick={onMore}>Show more</Button>
+        </div>
+      )}
+    </>
+  );
+}
+
 // ── Danger zone ───────────────────────────────────────────────────────────────
 
 function DangerSection({ token, handle, repoName, fullName, isOwner }: {
@@ -2339,7 +2459,13 @@ function LfsSection({ token, handle, repoName, isOwner }: { token: string; handl
     );
   }
 
-  return <div data-testid="lfs-settings">{header}<LfsStorageView storage={storage} handle={handle} /></div>;
+  return (
+    <div data-testid="lfs-settings">
+      {header}
+      <LfsStorageView storage={storage} handle={handle} />
+      <div className="mt-8"><LfsLocksPanel token={token} handle={handle} repoName={repoName} /></div>
+    </div>
+  );
 }
 
 /** The storage numbers themselves, once loaded. */

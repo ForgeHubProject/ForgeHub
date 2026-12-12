@@ -56,6 +56,10 @@ vi.mock("../prisma.js", () => ({
     protectedBranch: {
       findFirst: vi.fn().mockResolvedValue(null),
     },
+    // Git LFS locks (#305): none, unless a test says otherwise.
+    lfsLock: {
+      findMany: vi.fn().mockResolvedValue([]),
+    },
     workflowRun: {
       findMany: vi.fn().mockResolvedValue([]),
     },
@@ -1372,6 +1376,24 @@ describe("review-comment suggestions (issue #119)", () => {
     expect(vi.mocked(prisma.protectedBranch.findFirst)).toHaveBeenCalledWith(
       expect.objectContaining({ where: { repoId: "repo-prc-1", branch: "feature" } }),
     );
+    expect(vi.mocked(commitFileToBranch)).not.toHaveBeenCalled();
+  });
+
+  // Git LFS locks (#305): the apply is a server-side commit the hook never sees.
+  it("423s applying to a file someone else has locked with Git LFS", async () => {
+    vi.mocked(prisma.pullRequestReviewComment.findFirst).mockResolvedValue(suggestionComment() as never);
+    vi.mocked(prisma.lfsLock.findMany).mockResolvedValueOnce([
+      { id: "lock-1", path: "src/a.ts", lockedAt: new Date(), ownerId: "bob-id", owner: { handle: "bob" } },
+    ] as never);
+    const { commitFileToBranch } = await import("../git-utils.js");
+
+    const res = await app.inject({
+      method: "POST",
+      url: "/repos/alice/my-repo/pulls/1/review-comments/sugg-comment-1/apply-suggestion",
+      headers: { authorization: aliceToken },
+    });
+    expect(res.statusCode).toBe(423);
+    expect(res.json().error).toContain("is locked by @bob");
     expect(vi.mocked(commitFileToBranch)).not.toHaveBeenCalled();
   });
 

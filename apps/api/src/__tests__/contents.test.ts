@@ -11,6 +11,8 @@ vi.mock("../prisma.js", () => ({
     user: { findUnique: vi.fn() },
     protectedBranch: { findFirst: vi.fn() },
     personalAccessToken: { findUnique: vi.fn(), update: vi.fn() },
+    // Git LFS locks (#305): none, unless a test says otherwise.
+    lfsLock: { findMany: vi.fn(async () => []) },
   },
 }));
 vi.mock("../git-push-shared.js", async (importOriginal) => ({

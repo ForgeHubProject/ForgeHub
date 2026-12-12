@@ -364,6 +364,10 @@ Repositories can keep large files (models, PSDs, audio) in [Git LFS](https://git
 | `PUT /git/:handle/:repo/info/lfs/objects/:oid` | Upload one object through its link |
 | `GET /git/:handle/:repo/info/lfs/objects/:oid` | Download one object through its link (resumable with `Range`) |
 | `POST /git/:handle/:repo/info/lfs/verify` | Confirm an upload arrived |
+| `POST /git/:handle/:repo/info/lfs/locks` | Lock a file |
+| `GET /git/:handle/:repo/info/lfs/locks` | List locks (by `path` or `id`, a page at a time) |
+| `POST /git/:handle/:repo/info/lfs/locks/verify` | Before a push: the pusher's locks and everyone else's |
+| `POST /git/:handle/:repo/info/lfs/locks/:id/unlock` | Unlock (`force` for someone else's lock, admins only) |
 | `GET /repos/:handle/:name/lfs` | What the repository stores, and its owner against their cap (repository admins; Settings → Git LFS) |
 
 - **Access** is a clone's for downloads and a push's for uploads: public repositories download without signing in, and an upload needs write access (and `repo:write` on a token).
@@ -374,10 +378,11 @@ Repositories can keep large files (models, PSDs, audio) in [Git LFS](https://git
 - **Forks** link their parent's objects instead of copying them, when they're made and again whenever they sync, so a fork's LFS files work at once and take no space.
 - **Storage caps.** `FORGEHUB_LFS_QUOTA_BYTES` caps what each owner (a person, or an organization for its repositories) stores across their repositories; unset, there is no cap. Each object counts once per owner, however many of their repositories hold it, and a fork's inherited objects count for the parent's owner, not the fork's. The batch answers an upload that would go over with a per-object `507` that says how much is used, and the upload itself is checked again. Repository settings show the numbers under Git LFS.
 - **Cleanup.** Deleting a repository drops its links. An hourly sweep (and one at boot) marks objects no repository links, and removes them, bytes and row, once they have stayed unlinked for a day; an upload of a marked object clears its mark first. Unfinished uploads older than a day go too.
+- **Locks.** `git lfs lock <path>`, or Lock file on the file's page, holds a file for one person on every branch until they unlock it, so two people never edit the same binary at once. It works the same over an SSH remote: the upload sign-in `git-lfs-authenticate` gives covers locking. Until then the server refuses anyone else's change to it: a push whose new commits change it (the pre-receive hook, beside branch protection, because the client only warns unless `lfs.locksverify` is set), a web edit, or an applied suggestion. Merging a pull request isn't checked, as its commits were checked when they were pushed. Anyone who can push can lock; the holder unlocks, and a repository admin can unlock anyone's (`git lfs unlock --force`, or Settings → Git LFS, which lists the locks). The website uses `GET`/`POST /repos/:handle/:name/lfs/locks` and `DELETE /repos/:handle/:name/lfs/locks/:id`.
 - **Settings.** `FORGEHUB_LFS` (`on` by default, or `off`), `FORGEHUB_LFS_MAX_OBJECT_BYTES` (2 GiB by default, as on GitHub's free plan) and `FORGEHUB_LFS_QUOTA_BYTES` (no cap by default); see `.env.example`.
 - **Behind a proxy**, the `/git/` location needs what the bundled nginx files give it: no request size limit (`client_max_body_size 0`), no request or response buffering, and the client's `Host` passed through (object links are built from `PUBLIC_URL`, or from the address the request came in on).
 
-Not yet: file locking. That is the last step of #305. Editing or uploading a file stored with Git LFS on the web isn't offered, and downloaded archives (zip, tar) hold pointers.
+Not yet: editing or uploading a file stored with Git LFS on the web, and LFS files in downloaded archives (zip, tar), which hold pointers.
 
 ### Git over SSH (issue #116)
 

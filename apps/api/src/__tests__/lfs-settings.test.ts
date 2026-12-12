@@ -53,7 +53,9 @@ describe("LFS object links", () => {
     expect(verifyLfsLink(token)).toBeNull();
     process.env["JWT_SECRET"] = "test-secret-at-least-16-chars";
     const [payload, sig] = token.split(".");
-    const flipped = `${payload}.${sig!.slice(0, -2)}${sig!.endsWith("A") ? "B" : "A"}${sig!.slice(-1)}`;
+    // Change the second-to-last character (the last carries padding bits, so
+    // changing it can leave the bytes alone) to one it isn't already.
+    const flipped = `${payload}.${sig!.slice(0, -2)}${sig!.at(-2) === "A" ? "B" : "A"}${sig!.slice(-1)}`;
     expect(verifyLfsLink(flipped)).toBeNull();
     expect(verifyLfsLink(`${payload}.${sig}.extra`)).toBeNull();
     expect(verifyLfsLink("not a token")).toBeNull();

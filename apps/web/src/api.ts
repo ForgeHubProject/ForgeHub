@@ -1289,6 +1289,49 @@ export async function listRepoPaths(
   return req(`/repos/${handle}/${repoName}/paths?ref=${encodeURIComponent(ref)}`, { token: token ?? undefined });
 }
 
+/** A Git LFS lock (#305): one person holds a file so nobody else changes it meanwhile. */
+export type LfsLock = {
+  id: string;
+  path: string;
+  lockedAt: string;
+  owner: { id: string; handle: string };
+  /** The viewer holds it. */
+  mine: boolean;
+  /** The viewer may unlock it: their own, or anyone's as an admin. */
+  canUnlock: boolean;
+};
+
+export type LfsLocks = {
+  locks: LfsLock[];
+  nextCursor: string | null;
+  /** The viewer may lock files (write access). */
+  canLock: boolean;
+  /** The viewer may unlock anyone's lock (admin). */
+  canUnlockAny: boolean;
+};
+
+/** A repository's Git LFS locks, or just the one on `path`. Fails with 404 when Git LFS is off. */
+export async function listLfsLocks(
+  token: string | null,
+  handle: string,
+  repoName: string,
+  opts: { path?: string; cursor?: string } = {},
+): Promise<LfsLocks> {
+  const qs = new URLSearchParams();
+  if (opts.path !== undefined) qs.set("path", opts.path);
+  if (opts.cursor) qs.set("cursor", opts.cursor);
+  const q = qs.toString();
+  return req(`/repos/${handle}/${repoName}/lfs/locks${q ? `?${q}` : ""}`, { token: token ?? undefined });
+}
+
+export async function lockLfsFile(token: string, handle: string, repoName: string, path: string): Promise<{ lock: LfsLock }> {
+  return req(`/repos/${handle}/${repoName}/lfs/locks`, { method: "POST", token, body: JSON.stringify({ path }) });
+}
+
+export async function unlockLfsFile(token: string, handle: string, repoName: string, id: string): Promise<{ lock: LfsLock }> {
+  return req(`/repos/${handle}/${repoName}/lfs/locks/${encodeURIComponent(id)}`, { method: "DELETE", token });
+}
+
 export async function listTree(
   token: string | null,
   handle: string,
