@@ -6,6 +6,8 @@ import { runPostReceiveEffects, snapshotHeadShas } from "../git-push-shared.js";
 import { resolveActorIdentity } from "../pull-merge.js";
 import { cleanPath, commitChanges, type FileChange } from "../web-commit.js";
 import { lockedMessage, locksHeldByOthers } from "../lfs/locks.js";
+import { lfsEnabled } from "../lfs/settings.js";
+import { storeLfsFiles } from "../lfs/store.js";
 
 /** GitHub's web limits: 25 MiB a file; we cap one commit at 50 MiB and 100 changes. */
 const FILE_LIMIT = 25 * 1024 * 1024;
@@ -120,8 +122,13 @@ export async function contentRoutes(app: FastifyInstance) {
         changes,
         message,
         author: await resolveActorIdentity(userId),
+        // Files .gitattributes sends to Git LFS are stored there, as a push from `git lfs` would (#344).
+        storeLfs: lfsEnabled() ? (files) => storeLfsFiles(repo, files) : undefined,
       });
 
+      if (!result.ok && result.reason === "lfs") {
+        return reply.status(result.status).send({ error: result.detail, reason: result.reason });
+      }
       if (!result.ok) {
         const status = result.reason === "invalid" ? 400 : result.reason === "missing" ? 404 : 409;
         const error = result.detail ?? {
@@ -137,7 +144,7 @@ export async function contentRoutes(app: FastifyInstance) {
       // The same follow-ups as a push: ingestion, webhooks, CI, PR heads.
       await runPostReceiveEffects(app, { id: repo.id, storageKey: repo.storageKey }, userId, repoPath, shasBefore);
 
-      return reply.status(201).send({ sha: result.sha, branch: target, parent: result.parent });
+      return reply.status(201).send({ sha: result.sha, branch: target, parent: result.parent, lfs: result.lfs });
     },
   );
 }

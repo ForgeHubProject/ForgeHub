@@ -12,7 +12,7 @@ import {
 import type { Crumb } from "../ui";
 import type { BlameHunk } from "../types";
 import { useSemanticFormatsReady } from "../lib/fhrFormats";
-import { fileBody } from "../lib/fileBody";
+import { fileBody, fileEdits } from "../lib/fileBody";
 import { LatestFileChange } from "./LatestFileChange";
 import {
   extensionKey,
@@ -46,7 +46,6 @@ function LockGlyph() {
 }
 
 /** Text files up to this size open in the web editor (#254); larger ones are pushed. */
-const EDITABLE_BYTES = 2 * 1024 * 1024;
 
 const SHA_RE = /^[0-9a-f]{40}$/;
 
@@ -236,9 +235,7 @@ export function BlobViewer({ token, handle, repoName, ref, path, repoBase, befor
   const body = fileBody({ semantic, manifestSettled, meta });
   const lfsMissing = body === "lfs-missing";
   const binaryBody = body === "latest-change" || body === "binary" || lfsMissing;
-  // A file stored with Git LFS is never edited or replaced on the web: a web
-  // commit would put its bytes in git where the pointer belongs (#305).
-  const inLfs = !!meta?.lfs;
+  const edits = fileEdits(!!canEdit, meta);
   const declineView = useCallback(() => {
     // Loading now, in the same render that drops `semantic`, so the "File not
     // found" branch (no content, not semantic) never shows before the fetch.
@@ -556,7 +553,7 @@ export function BlobViewer({ token, handle, repoName, ref, path, repoBase, befor
             </span>
           </div>
           <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-            {canEdit && meta?.binary === false && !inLfs && meta.size <= EDITABLE_BYTES && (
+            {edits.edit && (
               <Tooltip label="Edit this file">
                 <button
                   type="button"
@@ -640,7 +637,7 @@ export function BlobViewer({ token, handle, repoName, ref, path, repoBase, befor
               {canEdit && (
                 <>
                   <DropdownSeparator />
-                  {meta?.binary && !inLfs && (
+                  {edits.replace && (
                     <DropdownItem onSelect={() => navigate(`${repoBase}/upload/${ref}${path.includes("/") ? `/${path.slice(0, path.lastIndexOf("/"))}` : ""}`)}>
                       Upload a new version
                     </DropdownItem>
