@@ -28,6 +28,11 @@ export function couldBeLfsPointer(size: number): boolean {
   return size >= LFS_POINTER_MIN_BYTES && size < LFS_POINTER_MAX_BYTES;
 }
 
+/** The pointer file git stores for an object, as `git lfs` writes it. */
+export function lfsPointerText(oid: string, size: number): string {
+  return `version ${VERSIONS[0]}\noid sha256:${oid}\nsize ${size}\n`;
+}
+
 /** The object a pointer file names, or null when the bytes aren't a pointer. */
 export function parseLfsPointer(bytes: Buffer): LfsPointer | null {
   if (!couldBeLfsPointer(bytes.length)) return null;

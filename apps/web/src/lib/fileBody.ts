@@ -31,3 +31,21 @@ export function fileBody(f: {
   if (f.meta?.binary) return f.meta.format?.semanticDiffs ? "latest-change" : "binary";
   return "text";
 }
+
+/** Text files up to this size open in the web editor. */
+export const EDITABLE_BYTES = 2 * 1024 * 1024;
+
+/**
+ * What the file page offers someone who may write to the repository: Edit for
+ * a text file small enough for the editor, Upload a new version for a binary
+ * file. A file stored with Git LFS is changed like any other, because the web
+ * commit stores the new bytes in LFS again (#344), but not while its object is
+ * missing from the server: there is nothing to edit.
+ */
+export function fileEdits(
+  canEdit: boolean,
+  meta: Pick<BlobMeta, "binary" | "size" | "lfs"> | null | undefined,
+): { edit: boolean; replace: boolean } {
+  if (!canEdit || !meta || (meta.lfs && !meta.lfs.stored)) return { edit: false, replace: false };
+  return { edit: !meta.binary && meta.size <= EDITABLE_BYTES, replace: meta.binary };
+}
