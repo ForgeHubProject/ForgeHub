@@ -191,8 +191,21 @@ export async function lfsPointerSizes(
 ): Promise<Map<string, number>> {
   const sizes = new Map<string, number>();
   if (!lfsEnabled()) return sizes;
+  for (const [blob, pointer] of await readLfsPointers(storageKey, blobs)) sizes.set(blob, pointer.size);
+  return sizes;
+}
+
+/**
+ * The LFS pointers among `blobs`, by blob oid: the object each one names. One
+ * `git cat-file --batch` reads every blob small enough to be a pointer.
+ */
+export async function readLfsPointers(
+  storageKey: string,
+  blobs: { oid: string; size: number }[],
+): Promise<Map<string, LfsPointer>> {
+  const pointers = new Map<string, LfsPointer>();
   const candidates = [...new Set(blobs.filter((b) => couldBeLfsPointer(b.size)).map((b) => b.oid))];
-  if (candidates.length === 0) return sizes;
+  if (candidates.length === 0) return pointers;
 
   const cwd = bareRepoPathFromKey(storageKey);
   const out = await new Promise<Buffer>((resolve, reject) => {
@@ -216,8 +229,8 @@ export async function lfsPointerSizes(
     if (!header) continue;
     const length = Number(header[3]);
     const pointer = header[2] === "blob" ? parseLfsPointer(out.subarray(at, at + length)) : null;
-    if (pointer) sizes.set(header[1]!, pointer.size);
+    if (pointer) pointers.set(header[1]!, pointer);
     at += length + 1;
   }
-  return sizes;
+  return pointers;
 }

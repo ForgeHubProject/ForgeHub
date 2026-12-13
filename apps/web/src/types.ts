@@ -273,6 +273,8 @@ export type Repo = {
   importSource?: string | null;
   importStatus?: "queued" | "importing" | "failed" | null;
   importError?: string | null;
+  /** What a finished import left behind (#341), for its admins until they dismiss it. */
+  importNotice?: string | null;
   /** SSH transport port from server config (issue #116); null/absent = SSH disabled. */
   sshPort?: number | null;
   /** Optional explicit SSH host override; when null the browser hostname is used. */
