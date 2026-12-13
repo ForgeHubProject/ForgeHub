@@ -135,6 +135,12 @@ export type FileDiffMeta = {
   officialBuild: string | null;
   /** The repo's `.forge/handlers` pin for this handler, null when unpinned. */
   pinnedBuild: string | null;
+  /**
+   * The largest file, per side, each tier takes for this handler (FHR#74).
+   * Absent from a server older than per-handler limits.
+   */
+  serverMaxBytes?: number;
+  browserMaxBytes?: number;
 };
 
 /** Compute-tier metadata for one file at a commit (no diff is computed). */

@@ -5,7 +5,7 @@ import { git, formatsAtCommit } from "../git-utils.js";
 import { lfsMissingBody, openFileStream, readFileBytes, statFile, type FileRead } from "../lfs/files.js";
 import { rawblobMaxBytes, RAWBLOB_SHARED_MAX_AGE_SECONDS } from "../rawblob-limits.js";
 import { officialHandlerId, officialWasmDiffOutcome } from "../fhr/official-handlers.js";
-import { formatSize, handlerMaxBytes } from "../fhr/limits.js";
+import { fileMaxBytes, formatSize } from "../fhr/limits.js";
 
 // Semantic diff for a single file across one commit, computed on demand from
 // the two git blobs. This is the bridge that lets the commit/PR file views show
@@ -87,10 +87,12 @@ export async function fileDiffRoutes(app: FastifyInstance) {
       // A file kept in Git LFS is diffed as the object its pointer names (#305).
       const files = { id: repo.id, storageKey };
       const absent: FileRead = { kind: "missing" };
+      // Read up to what the file's handler takes (FHR#74): no further.
+      const limit = await fileMaxBytes(filePath);
       const [baseRead, headRead] = await Promise.all([
         // basePath is where the file lived before a rename; it defaults to `path`.
-        baseSha ? readFileBytes(files, baseSha, basePath || filePath) : Promise.resolve(absent),
-        readFileBytes(files, sha, filePath),
+        baseSha ? readFileBytes(files, baseSha, basePath || filePath, limit) : Promise.resolve(absent),
+        readFileBytes(files, sha, filePath, limit),
       ]);
 
       // Order matters, and it runs most-fundamental-first: a request that was
@@ -118,7 +120,7 @@ export async function fileDiffRoutes(app: FastifyInstance) {
       // real reason and carries the real size, so the client can say something
       // true and a bug report can quote a number.
       const oversized = [headRead, baseRead].find((r) => r.kind === "too-large");
-      if (oversized?.kind === "too-large") return tooLarge(reply, filePath, oversized.size, handlerMaxBytes());
+      if (oversized?.kind === "too-large") return tooLarge(reply, filePath, oversized.size, limit);
       // A tree at the head path is not a file, and this route has known that
       // since the pre-flight — it just used to throw the answer away. Left
       // alone, a directory falls through as an empty head blob and the diff
