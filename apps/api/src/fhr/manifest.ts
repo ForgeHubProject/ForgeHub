@@ -31,6 +31,11 @@ export type ParsedManifest = {
    * different build produced (SPEC-RENDERING §4 invariants).
    */
   builds: Map<string, string>;
+  /**
+   * handler id → the largest file, per side, the handler is given at the
+   * reference budget (FHR#74, the manifest's `[limits]`). Absent: the budget.
+   */
+  maxBytes: Map<string, number>;
 };
 
 type CacheEntry = { manifest: ParsedManifest; fetchedAt: number };
@@ -43,6 +48,7 @@ let inflight: Promise<ParsedManifest> | null = null;
  *   [formats]  ".gltf" = { handler = "gltf-scene", build = "…" }
  *   [assets.handlers."gltf-scene"]  "wasm-fhr1" = "https://…/forge-handler-gltf-scene.fhr1.wasm"
  *   [assets.renderers]  "gltf-scene" = "https://…/renderer-gltf-scene.js"
+ *   [limits]  "csv" = { max-bytes = 16777216 }
  * Unknown/extra keys (native binaries, the retired Go-only `wasm` build,
  * metadata) are ignored — ForgeHub only consumes the fhr-wasm-1 module and the
  * renderer bundle.
@@ -54,6 +60,7 @@ export function parseManifest(toml: string): ParsedManifest {
       handlers?: Record<string, Record<string, unknown>>;
       renderers?: Record<string, unknown>;
     };
+    limits?: Record<string, Record<string, unknown>>;
   };
 
   const formats = new Map<string, string>();
@@ -79,7 +86,15 @@ export function parseManifest(toml: string): ParsedManifest {
     if (typeof url === "string") rendererUrls.set(id, url);
   }
 
-  return { formats, wasmFhr1Urls, rendererUrls, builds };
+  // [limits] "csv" = { max-bytes = 16777216 }: a positive whole number of bytes, or ignored.
+  const maxBytes = new Map<string, number>();
+  for (const [id, limit] of Object.entries(raw.limits ?? {})) {
+    const n = limit?.["max-bytes"];
+    const bytes = typeof n === "bigint" ? Number(n) : n;
+    if (typeof bytes === "number" && Number.isSafeInteger(bytes) && bytes > 0) maxBytes.set(id, bytes);
+  }
+
+  return { formats, wasmFhr1Urls, rendererUrls, builds, maxBytes };
 }
 
 /**
@@ -139,6 +154,11 @@ export async function rendererIds(): Promise<string[]> {
  */
 export async function handlerBuild(handlerId: string): Promise<string | null> {
   return (await getManifest()).builds.get(handlerId) ?? null;
+}
+
+/** The largest file the manifest says a handler takes at the reference budget, or null when it says nothing. */
+export async function handlerDeclaredMaxBytes(handlerId: string): Promise<number | null> {
+  return (await getManifest()).maxBytes.get(handlerId) ?? null;
 }
 
 /** Every stamped build, handler id → build (unstamped handlers are absent). */

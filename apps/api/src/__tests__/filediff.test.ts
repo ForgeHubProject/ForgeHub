@@ -285,6 +285,20 @@ describe("GET /repos/:handle/:name/filediff", () => {
     expect(vi.mocked(officialWasmDiffOutcome)).not.toHaveBeenCalled();
   });
 
+  it("holds a file to its handler's limit from the manifest, scaled by the server's own (FHR#74)", async () => {
+    // The manifest's figures are at the default 32 MiB; this server is set to 1 MiB, a 32nd.
+    __setManifestForTests(`${MANIFEST}\n[limits]\n"gltf-scene" = { max-bytes = ${64 * 1024 * 1024} }\n`);
+    vi.mocked(officialWasmDiffOutcome).mockClear();
+    const allowed = await get(`path=huge.gltf&sha=${oversizeSha}`);
+    expect(allowed.statusCode).toBe(200); // 2 MiB for this handler here
+    expect(vi.mocked(officialWasmDiffOutcome).mock.calls[0]![3]).toHaveLength(OVERSIZE_BYTES);
+
+    __setManifestForTests(`${MANIFEST}\n[limits]\n"gltf-scene" = { max-bytes = ${16 * 1024 * 1024} }\n`);
+    const refused = await get(`path=huge.gltf&sha=${oversizeSha}`);
+    expect(refused.statusCode).toBe(413);
+    expect(refused.json()).toMatchObject({ limit: 512 * 1024, error: "The server diffs files up to 512 KB, and this one is 1.5 MB" });
+  });
+
   it("400s — not 413s — for a malformed request whose other side is over the cap", async () => {
     // Ordering. `base` carries a NUL, so the base read is `invalid`; the head
     // is the oversized file, so it is `too-large`. Checking too-large first

@@ -162,6 +162,15 @@ describe("assessBrowserTier (capability detection)", () => {
     expect(TIER_B_MAX_BLOB_BYTES).toBe(100 * 1024 * 1024);
   });
 
+  it("holds a file to its handler's own ceiling when the server sends one (FHR#74)", () => {
+    const MiB = 1024 * 1024;
+    const json = meta({ headSize: 20 * MiB, browserMaxBytes: 12 * MiB });
+    const a = assessBrowserTier(json, true);
+    expect(a.available).toBe(false);
+    if (!a.available) expect(a.reason).toBe("this file is too large to compute in the browser (20 MB, limit 12 MB per revision)");
+    expect(assessBrowserTier(meta({ headSize: 20 * MiB }), true).available).toBe(true); // an older server: 100 MiB
+  });
+
   it("allows a pair whose combined size exceeds one blob's ceiling", () => {
     const each = TIER_B_MAX_BLOB_BYTES - 1;
     expect(assessBrowserTier(meta({ baseSize: each, headSize: each }), true)).toEqual({
