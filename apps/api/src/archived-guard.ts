@@ -8,13 +8,15 @@ const WRITES = new Set(["POST", "PUT", "PATCH", "DELETE"]);
  * What an archived repository still takes: unarchiving it (its settings),
  * deleting it, and starring or watching it, as on GitHub. And, for one that
  * came over from GitHub archived, carrying on bringing its issues over when
- * that stopped: it finishes copying what GitHub has, it adds nothing new.
+ * that stopped: it finishes copying what GitHub has, it adds nothing new. And
+ * dismissing the note its import left (#341), which changes no content.
  */
 const ALLOWED = [
   /^\/repos\/:handle\/:name$/,
   /^\/repos\/:handle\/:name\/settings$/,
   /^\/repos\/:handle\/:name\/(star|watch)$/,
   /^\/repos\/:handle\/:name\/import\/issues\/retry$/,
+  /^\/repos\/:handle\/:name\/import\/notice$/,
 ];
 
 /**

@@ -5,6 +5,7 @@ import { bareRepoPathFromKey } from "./git-storage.js";
 import { branchExists, setDefaultBranch } from "./git-utils.js";
 import { runPostReceiveEffects } from "./git-push-shared.js";
 import { prisma } from "./prisma.js";
+import { describeLfsMisses, importLfsObjects, type LfsImportOutcome } from "./lfs/import.js";
 import { decryptSecret, encryptSecret } from "./two-factor.js";
 import { handleSchema, isGithubAvatarUrl, isWebAddress, topicSchema } from "./validation.js";
 
@@ -357,6 +358,14 @@ export async function fetchPullHeads(storageKey: string, source: { owner: string
   await fetchRefs(storageKey, source, [], ["+refs/pull/*/head:refs/pull/*/head"], token);
 }
 
+/** The import stopped: recorded for the repository's page to offer Retry, and its token dropped. */
+async function failImport(repoId: string, importError: string): Promise<void> {
+  await prisma.repo
+    .update({ where: { id: repoId }, data: { importStatus: "failed", importError } })
+    .catch(() => {}); // deleted meanwhile
+  await dropImportToken(repoId);
+}
+
 /**
  * The background job, with the person's token when they gave one (#319); never throws, a
  * failure is recorded for the repository's page to offer Retry (#289), and drops the token.
@@ -381,14 +390,34 @@ export async function runGithubImport(
       ? `Fetching ${from} took longer than 30 minutes.`
       : `Could not fetch ${from}. It may have been deleted, made private, or changed during the import.`)
       + (token ? " Retry and give your GitHub token again." : "");
-    await prisma.repo
-      .update({ where: { id: repo.id }, data: { importStatus: "failed", importError } })
-      .catch(() => {}); // deleted meanwhile
-    await dropImportToken(repo.id);
+    await failImport(repo.id, importError);
+    return;
+  }
+  // Its Git LFS objects (#341): after the history, before what a push runs, so
+  // ingestion reads the files and not their pointers. The person's token, or
+  // the server's for a public repository, as GitHub's API is asked.
+  let lfs: LfsImportOutcome;
+  try {
+    lfs = await importLfsObjects(repo, source, token ?? (source.private ? null : githubToken()), {
+      log: (message) => app.log.warn(`importing ${from}, Git LFS: ${message}`),
+    });
+  } catch (err) {
+    app.log.error({ err }, `importing the Git LFS files of ${from} failed`);
+    await failImport(repo.id, `Could not bring the Git LFS files of ${from} over.` + (token ? " Retry and give your GitHub token again." : " Retry to try again."));
+    return;
+  }
+  // A fetch that failed or was cut short: a retry brings the rest (what's here is kept).
+  const unfetched = describeLfsMisses(lfs, ["failed"]);
+  if (unfetched) {
+    await failImport(repo.id, `${unfetched} Retry to fetch the rest.` + (token ? " Give your GitHub token again." : ""));
     return;
   }
   try {
-    await prisma.repo.update({ where: { id: repo.id }, data: { importStatus: null, importError: null } });
+    await prisma.repo.update({
+      where: { id: repo.id },
+      // Files a retry can't bring (over a limit, missing on GitHub) are a note, not a failure.
+      data: { importStatus: null, importError: null, importNotice: describeLfsMisses(lfs, ["over-limit", "over-cap", "not-on-github"]) },
+    });
     // The first refs count as a push: ingestion, formats, activity, webhooks, CI.
     await runPostReceiveEffects(app, repo, actorId, bareRepoPathFromKey(repo.storageKey), new Map());
     // Archived on GitHub: read-only here too, now its history is in. Its issues
