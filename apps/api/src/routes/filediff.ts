@@ -4,6 +4,7 @@ import { canRead, resolveRepo } from "../repo-access.js";
 import { git, formatsAtCommit } from "../git-utils.js";
 import { lfsMissingBody, openFileStream, readFileBytes, statFile, type FileRead } from "../lfs/files.js";
 import { rawblobMaxBytes, RAWBLOB_SHARED_MAX_AGE_SECONDS } from "../rawblob-limits.js";
+import { ifRangeHolds, parseRange } from "../http-range.js";
 import { officialHandlerId, officialWasmDiffOutcome } from "../fhr/official-handlers.js";
 import { formatSize, handlerMaxBytes } from "../fhr/limits.js";
 
@@ -203,8 +204,8 @@ export async function fileDiffRoutes(app: FastifyInstance) {
   // see rawblob-limits.ts — but nothing is imposed on them.)
   //
   // The shape is decide-then-pump: one `cat-file --batch-check` pre-flight
-  // settles 400/404/413/304 and yields the exact size *before a single header
-  // is written*, then git's stdout is piped to the socket. Past that point the
+  // settles 400/404/413/304/416 and yields the exact size *before a single
+  // header is written*, then git's stdout is piped to the socket. Past that point the
   // only way to signal failure is to abort the connection, so nothing below the
   // pre-flight is allowed to be a judgement call.
   //
@@ -296,23 +297,44 @@ export async function fileDiffRoutes(app: FastifyInstance) {
         return reply.status(304).header("ETag", etag).header("Cache-Control", cacheControl).send();
       }
 
-      const sendHeaders = () =>
-        reply
+      // A file kept in Git LFS can be read from any offset, so it answers a
+      // `Range` (a resumed download, a reader that wants one part). A file kept
+      // in git can't: git stores a blob compressed, and the only way to byte N
+      // is through every byte before it. Serving its ranges would let a client
+      // make the server read a whole file (about 0.6 s a GiB) for each few bytes
+      // it asks for, so those stay whole, and say so with `Accept-Ranges: none`.
+      // A HEAD answers which kind of file it is; a range is defined for GET only.
+      const rangeable = stat.lfs;
+      const range =
+        rangeable && request.method === "GET" && ifRangeHolds(request.headers["if-range"], etag)
+          ? parseRange(request.headers.range, stat.size)
+          : null;
+      if (range === "unsatisfiable") {
+        return reply
+          .status(416)
+          .header("Content-Range", `bytes */${stat.size}`)
+          .header("Accept-Ranges", "bytes")
+          .header("ETag", etag)
+          .send({ error: "The requested range is outside the file", size: stat.size });
+      }
+
+      const sendHeaders = () => {
+        if (range) reply.status(206).header("Content-Range", `bytes ${range.start}-${range.end}/${stat.size}`);
+        return reply
           .header("Content-Type", "application/octet-stream")
           // Content-Length comes from the pre-flight, not from a buffer:
           // Fastify only computes it for Buffers, and without it the response
           // goes chunked and a client cannot tell a truncated download from a
           // complete one, or show progress. On a very large file that is the
           // whole difference between "downloading" and "hung".
-          .header("Content-Length", String(stat.size))
+          .header("Content-Length", String(range ? range.end - range.start + 1 : stat.size))
           .header("ETag", etag)
           .header("Cache-Control", cacheControl)
-          // Honest: git blobs are zlib-deflated with no random access, so the
-          // origin cannot satisfy a Range. Saying `none` stops download managers
-          // from attempting resumes that would silently restart. (An LFS object
-          // could be ranged, and the LFS API does; this route keeps one answer.)
-          .header("Accept-Ranges", "none")
+          // `none` for a file kept in git (see above) stops download managers
+          // from attempting resumes that would silently restart.
+          .header("Accept-Ranges", rangeable ? "bytes" : "none")
           .header("X-Content-Type-Options", "nosniff");
+      };
 
       // The whole HEAD answer is already in hand. Returning here is what keeps
       // a HEAD from spawning a git child only to throw its output away.
@@ -368,7 +390,7 @@ export async function fileDiffRoutes(app: FastifyInstance) {
         // finishes the body, so killing it on close is a no-op.)
         reply.raw.destroy();
         socket?.destroy();
-      });
+      }, range ?? undefined);
       // Fastify destroys the payload on disconnect and git dies on EPIPE, but
       // killing explicitly is deterministic and cheap — with no size ceiling, an
       // abandoned multi-gigabyte download must not leave a git process pinned.
