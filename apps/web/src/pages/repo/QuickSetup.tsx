@@ -7,12 +7,13 @@ import { useToast } from "../../ui";
  * commands that put the first commit in. Only for people who can push;
  * everyone else just reads that it's empty.
  */
-export function QuickSetup({ handle, repoName, defaultBranch, sshPort, sshHost, canPush }: {
+export function QuickSetup({ handle, repoName, defaultBranch, sshPort, sshHost, sshUser, canPush }: {
   handle: string;
   repoName: string;
   defaultBranch: string;
   sshPort?: number | null;
   sshHost?: string | null;
+  sshUser?: string | null;
   canPush: boolean;
 }) {
   const sshEnabled = typeof sshPort === "number" && sshPort > 0;
@@ -29,7 +30,7 @@ export function QuickSetup({ handle, repoName, defaultBranch, sshPort, sshHost, 
 
   const url =
     protocol === "ssh" && sshEnabled
-      ? sshCloneUrl({ handle, repoName, sshPort, sshHost, hostname: window.location.hostname })
+      ? sshCloneUrl({ handle, repoName, sshPort, sshHost, sshUser, hostname: window.location.hostname })
       : httpsCloneUrl({ apiBase: API_BASE, origin: window.location.origin, handle, repoName });
   const branch = defaultBranch || "main";
 

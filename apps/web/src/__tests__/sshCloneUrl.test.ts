@@ -4,28 +4,35 @@ import { sshCloneUrl } from "../api";
 describe("sshCloneUrl", () => {
   it("uses the browser hostname and configured port", () => {
     expect(sshCloneUrl({ handle: "alice", repoName: "proj", sshPort: 2222, hostname: "forge.example.com" })).toBe(
-      "ssh://git@forge.example.com:2222/alice/proj.git",
+      "ssh://forge@forge.example.com:2222/alice/proj.git",
     );
   });
 
   it("prefers an explicit server host override when set (here on port 22)", () => {
     expect(
       sshCloneUrl({ handle: "alice", repoName: "proj", sshPort: 22, sshHost: "git.internal", hostname: "localhost" }),
-    ).toBe("git@git.internal:alice/proj.git");
+    ).toBe("forge@git.internal:alice/proj.git");
   });
 
   it("drops the port and the ssh:// scheme on the standard port 22", () => {
     expect(sshCloneUrl({ handle: "alice", repoName: "proj", sshPort: 22, hostname: "forge.example.com" })).toBe(
-      "git@forge.example.com:alice/proj.git",
+      "forge@forge.example.com:alice/proj.git",
+    );
+  });
+
+  it("uses the user the server is configured with", () => {
+    expect(sshCloneUrl({ handle: "a", repoName: "b", sshPort: 22, sshUser: "git", hostname: "h.example" })).toBe("git@h.example:a/b.git");
+    expect(sshCloneUrl({ handle: "a", repoName: "b", sshPort: 2222, sshUser: "git", hostname: "h.example" })).toBe(
+      "ssh://git@h.example:2222/a/b.git",
     );
   });
 
   it("falls back to the hostname when the override is null/empty", () => {
     expect(sshCloneUrl({ handle: "a", repoName: "b", sshPort: 2252, sshHost: null, hostname: "127.0.0.1" })).toBe(
-      "ssh://git@127.0.0.1:2252/a/b.git",
+      "ssh://forge@127.0.0.1:2252/a/b.git",
     );
     expect(sshCloneUrl({ handle: "a", repoName: "b", sshPort: 2252, sshHost: "", hostname: "127.0.0.1" })).toBe(
-      "ssh://git@127.0.0.1:2252/a/b.git",
+      "ssh://forge@127.0.0.1:2252/a/b.git",
     );
   });
 });

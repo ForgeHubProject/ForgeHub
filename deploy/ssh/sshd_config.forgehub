@@ -1,5 +1,6 @@
 # Forge over the standard port 22 for ForgeHub, alongside normal administration.
-# Installed as /etc/ssh/sshd_config.d/forgehub.conf by install.sh. Only the `forge`
+# Installed as /etc/ssh/sshd_config.d/forgehub.conf by install.sh, which swaps `forge` for
+# its account argument when given one. Only that
 # user is affected; every other account logs in exactly as before.
 Match User forge
     AuthorizedKeysFile none
