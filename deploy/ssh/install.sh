@@ -28,22 +28,22 @@ if [ -n "$need" ]; then
   else echo "install an OpenSSH client and coreutils, then rerun" >&2; exit 1; fi
 fi
 
-# The account git clients connect as. Locked password (sshd refuses '!' accounts)
+# The account forge clients connect as. Locked password (sshd refuses '!' accounts)
 # and a real shell (sshd runs the forced command through it).
-if ! id git >/dev/null 2>&1; then
-  useradd --system --create-home --home-dir /var/lib/forgehub-git --shell /bin/sh git
+if ! id forge >/dev/null 2>&1; then
+  useradd --system --create-home --home-dir /var/lib/forgehub-forge --shell /bin/sh forge
 fi
-usermod -p '*' git
+usermod -p '*' forge
 
 install -d -m 0750 -o root -g git /etc/forgehub
 if [ ! -f /etc/forgehub/forward_key ]; then
   ssh-keygen -q -t ed25519 -N '' -C forgehub-forward -f /etc/forgehub/forward_key
 fi
-chown root:git /etc/forgehub/forward_key /etc/forgehub/forward_key.pub
+chown root:forge /etc/forgehub/forward_key /etc/forgehub/forward_key.pub
 chmod 0640 /etc/forgehub/forward_key
 chmod 0644 /etc/forgehub/forward_key.pub
 touch /etc/forgehub/known_hosts
-chown git:git /etc/forgehub/known_hosts
+chown forge:forge /etc/forgehub/known_hosts
 chmod 0644 /etc/forgehub/known_hosts
 
 cat > /etc/forgehub/ssh.conf <<CONF
@@ -129,5 +129,5 @@ Host side is ready. Now configure ForgeHub (e.g. in .env):
 
 then restart ForgeHub. Test from another machine:
 
-  git clone git@<this-host>:<owner>/<repo>.git
+  forge clone forge@<this-host>:<owner>/<repo>.git
 OUT

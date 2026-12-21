@@ -1,10 +1,10 @@
-# Git over the standard port 22 for ForgeHub, alongside normal administration.
-# Installed as /etc/ssh/sshd_config.d/forgehub.conf by install.sh. Only the `git`
+# Forge over the standard port 22 for ForgeHub, alongside normal administration.
+# Installed as /etc/ssh/sshd_config.d/forgehub.conf by install.sh. Only the `forge`
 # user is affected; every other account logs in exactly as before.
-Match User git
+Match User forge
     AuthorizedKeysFile none
     AuthorizedKeysCommand /usr/local/sbin/forgehub-authorized-keys %f %t %k
-    AuthorizedKeysCommandUser git
+    AuthorizedKeysCommandUser forge
     PasswordAuthentication no
     KbdInteractiveAuthentication no
     AllowTcpForwarding no
