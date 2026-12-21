@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { API_BASE, httpsCloneUrl, sshCloneUrl } from "../../api";
 import { useToast } from "../../ui";
 
@@ -18,6 +18,7 @@ export function QuickSetup({ handle, repoName, defaultBranch, sshPort, sshHost, 
 }) {
   const sshEnabled = typeof sshPort === "number" && sshPort > 0;
   const [protocol, setProtocol] = useState<"https" | "ssh">(sshEnabled ? "ssh" : "https");
+  const [cli, setCli] = useState<Cli>("forge");
 
   if (!canPush) {
     return (
@@ -32,7 +33,7 @@ export function QuickSetup({ handle, repoName, defaultBranch, sshPort, sshHost, 
     protocol === "ssh" && sshEnabled
       ? sshCloneUrl({ handle, repoName, sshPort, sshHost, sshUser, hostname: window.location.hostname })
       : httpsCloneUrl({ apiBase: API_BASE, origin: window.location.origin, handle, repoName });
-  const branch = defaultBranch || "main";
+  const commands = quickSetupCommands(cli, { repoName, url, branch: defaultBranch || "main" });
 
   return (
     <div className="border border-fh-border rounded-md bg-fh-surface divide-y divide-fh-border">
@@ -40,23 +41,7 @@ export function QuickSetup({ handle, repoName, defaultBranch, sshPort, sshHost, 
         <h3 className="text-fh-base font-semibold text-fh-fg">Quick setup — if you've done this kind of thing before</h3>
         <div className="mt-3 flex flex-wrap items-center gap-2">
           {sshEnabled && (
-            <div className="inline-flex rounded-md border border-fh-border overflow-hidden text-fh-xs" role="tablist" aria-label="Clone protocol">
-              {(["https", "ssh"] as const).map((p) => (
-                <button
-                  key={p}
-                  type="button"
-                  role="tab"
-                  aria-selected={protocol === p}
-                  onClick={() => setProtocol(p)}
-                  className={
-                    "px-2.5 py-1 font-medium cursor-pointer " +
-                    (protocol === p ? "bg-fh-surface-muted text-fh-fg" : "bg-fh-surface text-fh-fg-muted hover:text-fh-fg")
-                  }
-                >
-                  {p === "https" ? "HTTPS" : "SSH"}
-                </button>
-              ))}
-            </div>
+            <Tabs label="Clone protocol" options={[["https", "HTTPS"], ["ssh", "SSH"]]} value={protocol} onChange={setProtocol} />
           )}
           <CopyField text={url} label="Copy clone URL" />
         </div>
@@ -68,29 +53,67 @@ export function QuickSetup({ handle, repoName, defaultBranch, sshPort, sshHost, 
       </section>
       <Snippet
         title="…or create a new repository on the command line"
-        lines={[
-          `echo "# ${repoName}" >> README.md`,
-          "git init",
-          "git add README.md",
-          'git commit -m "first commit"',
-          `git branch -M ${branch}`,
-          `git remote add origin ${url}`,
-          `git push -u origin ${branch}`,
-        ]}
+        aside={<Tabs label="Command line tool" options={[["forge", "forge"], ["git", "git"]]} value={cli} onChange={setCli} />}
+        lines={commands.create}
       />
-      <Snippet
-        title="…or push an existing repository from the command line"
-        lines={[`git remote add origin ${url}`, `git branch -M ${branch}`, `git push -u origin ${branch}`]}
-      />
+      <Snippet title="…or push an existing repository from the command line" lines={commands.existing} />
     </div>
   );
 }
 
-function Snippet({ title, lines }: { title: string; lines: string[] }) {
+type Cli = "forge" | "git";
+
+/** The first-push steps, for the forge CLI or plain git: forge takes the same commands. */
+export function quickSetupCommands(cli: Cli, { repoName, url, branch }: { repoName: string; url: string; branch: string }) {
+  return {
+    create: [
+      `echo "# ${repoName}" >> README.md`,
+      `${cli} init`,
+      `${cli} add README.md`,
+      `${cli} commit -m "first commit"`,
+      `${cli} branch -M ${branch}`,
+      `${cli} remote add origin ${url}`,
+      `${cli} push -u origin ${branch}`,
+    ],
+    existing: [`${cli} remote add origin ${url}`, `${cli} branch -M ${branch}`, `${cli} push -u origin ${branch}`],
+  };
+}
+
+function Tabs<T extends string>({ label, options, value, onChange }: {
+  label: string;
+  options: [T, string][];
+  value: T;
+  onChange: (v: T) => void;
+}) {
+  return (
+    <div className="inline-flex rounded-md border border-fh-border overflow-hidden text-fh-xs" role="tablist" aria-label={label}>
+      {options.map(([v, text]) => (
+        <button
+          key={v}
+          type="button"
+          role="tab"
+          aria-selected={value === v}
+          onClick={() => onChange(v)}
+          className={
+            "px-2.5 py-1 font-medium cursor-pointer " +
+            (value === v ? "bg-fh-surface-muted text-fh-fg" : "bg-fh-surface text-fh-fg-muted hover:text-fh-fg")
+          }
+        >
+          {text}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+function Snippet({ title, aside, lines }: { title: string; aside?: ReactNode; lines: string[] }) {
   const text = lines.join("\n");
   return (
     <section className="p-4">
-      <h3 className="text-fh-base font-semibold text-fh-fg">{title}</h3>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="text-fh-base font-semibold text-fh-fg">{title}</h3>
+        {aside}
+      </div>
       <div className="mt-3 relative">
         <pre className="font-mono text-fh-xs text-fh-fg bg-fh-surface-inset border border-fh-border rounded-md p-3 pr-12 overflow-x-auto">
           {text}
