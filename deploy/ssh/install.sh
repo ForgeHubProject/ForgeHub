@@ -35,7 +35,7 @@ if ! id forge >/dev/null 2>&1; then
 fi
 usermod -p '*' forge
 
-install -d -m 0750 -o root -g git /etc/forgehub
+install -d -m 0750 -o root -g forge /etc/forgehub
 if [ ! -f /etc/forgehub/forward_key ]; then
   ssh-keygen -q -t ed25519 -N '' -C forgehub-forward -f /etc/forgehub/forward_key
 fi
