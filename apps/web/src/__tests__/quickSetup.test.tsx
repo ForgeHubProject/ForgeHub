@@ -30,7 +30,8 @@ describe("QuickSetup", () => {
   });
 
   it("starts on SSH when the server offers it", () => {
-    expect(render({ sshPort: 22 })).toContain("git remote add origin git@forgehubcode.com:gamedev/lanternfall.git");
+    expect(render({ sshPort: 22 })).toContain("git remote add origin forge@forgehubcode.com:gamedev/lanternfall.git");
+    expect(render({ sshPort: 22, sshUser: "git" })).toContain("git remote add origin git@forgehubcode.com:gamedev/lanternfall.git");
   });
 
   it("tells everyone else it's empty, with no commands", () => {

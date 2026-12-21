@@ -277,6 +277,8 @@ export type Repo = {
   sshPort?: number | null;
   /** Optional explicit SSH host override; when null the browser hostname is used. */
   sshHost?: string | null;
+  /** Account in SSH clone URLs (FORGEHUB_SSH_USER); absent means `forge`. */
+  sshUser?: string | null;
   /** Owner merge policy (issue #119): allowed methods + preselected default. */
   allowedMergeMethods?: Array<"merge" | "squash" | "rebase">;
   defaultMergeMethod?: "merge" | "squash" | "rebase";
