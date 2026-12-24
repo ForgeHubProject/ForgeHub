@@ -138,6 +138,7 @@ export function repoResponse(
     importSource?: string | null;
     importStatus?: string | null;
     importError?: string | null;
+    importNotice?: string | null;
     // Grouped star count (issue #88) — populated when the query includes
     // `_count.stars` (repoCardInclude does); 0 when the include was omitted.
     _count?: { stars: number };
@@ -186,6 +187,8 @@ export function repoResponse(
     importSource: r.importSource ?? null,
     importStatus: r.importStatus ?? null,
     importError: r.importError ?? null,
+    // What a finished import left behind (#341), until an admin dismisses it.
+    importNotice: r.importNotice ?? null,
 
     ...sshCloneConfig(),
     createdAt: r.createdAt.toISOString(),
@@ -757,13 +760,25 @@ export async function repoRoutes(app: FastifyInstance) {
     return prisma.$transaction(async (tx) => {
       const { count } = await tx.repo.updateMany({
         where: { id: repoId, importStatus: "failed" },
-        data: { importStatus: status, importError: null },
+        data: { importStatus: status, importError: null, importNotice: null },
       });
       if (count === 0) return false;
       if (githubToken) await keepImportToken(repoId, githubToken, tx);
       return true;
     });
   }
+
+  // DELETE /repos/:handle/:name/import/notice — an admin read what the import left behind (#341).
+  app.delete(
+    "/repos/:handle/:name/import/notice",
+    { preHandler: [app.authenticate, adminScope] },
+    async (request, reply) => {
+      const repo = await adminRepo(request, reply);
+      if (!repo) return reply;
+      await prisma.repo.update({ where: { id: repo.id }, data: { importNotice: null } });
+      return reply.status(204).send();
+    },
+  );
 
   // POST /repos/:handle/:name/import/retry { githubToken? } — run a failed GitHub import again (#289),
   // checking its source again first (it may have gone private or grown). A private one needs
