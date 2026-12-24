@@ -165,6 +165,20 @@ describe("GET /repos/:handle/:name/filediff-meta", () => {
     expect(body.officialBuild).toBe("e520cc6"); // differs → the UI must say so
   });
 
+  it("says how large a file each tier takes for the handler (FHR#74)", async () => {
+    const before = process.env["FORGEHUB_HANDLER_MAX_BYTES"];
+    delete process.env["FORGEHUB_HANDLER_MAX_BYTES"];
+    try {
+      const plain = (await get(`path=model.gltf&sha=${headSha}`)).json();
+      expect(plain).toMatchObject({ serverMaxBytes: 32 * 1024 * 1024, browserMaxBytes: 100 * 1024 * 1024 });
+      __setManifestForTests(`${MANIFEST}\n[limits]\n"gltf-scene" = { max-bytes = ${8 * 1024 * 1024} }\n`);
+      const declared = (await get(`path=model.gltf&sha=${headSha}`)).json();
+      expect(declared).toMatchObject({ serverMaxBytes: 8 * 1024 * 1024, browserMaxBytes: 25 * 1024 * 1024 });
+    } finally {
+      if (before !== undefined) process.env["FORGEHUB_HANDLER_MAX_BYTES"] = before;
+    }
+  });
+
   it("reports wasmAvailable=false when the manifest has no wasm asset", async () => {
     __setManifestForTests(MANIFEST_NO_WASM);
     const res = await get(`path=model.gltf&sha=${headSha}`);

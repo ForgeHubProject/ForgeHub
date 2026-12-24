@@ -39,6 +39,10 @@ export function isComputeTier(v: unknown): v is ComputeTier {
  * now measured (FHR#74): the glTF handler diffs a 100 MB pair in ~2-5 s and
  * ~0.8-1.3 GB of worker memory, inside BROWSER_WASM_TIMEOUT_MS. Above it the
  * card still offers `forge diff --web`, which has no ceiling.
+ *
+ * It is the ceiling for a handler as costly as glTF's. The server sends each
+ * handler's own (FHR#74: less for a handler the manifest gives less), and this
+ * one stands in when an older server sends none.
  */
 export const TIER_B_MAX_BLOB_BYTES = 100 * 1024 * 1024;
 
@@ -110,10 +114,11 @@ export function assessBrowserTier(
     return { available: false, reason: "the size of this file's blobs is unknown" };
   }
   const oversized = Math.max(meta.baseSize ?? 0, meta.headSize ?? 0);
-  if (oversized > TIER_B_MAX_BLOB_BYTES) {
+  const limit = meta.browserMaxBytes ?? TIER_B_MAX_BLOB_BYTES;
+  if (oversized > limit) {
     return {
       available: false,
-      reason: `this file is too large to compute in the browser (${formatBytes(oversized)}, limit ${formatBytes(TIER_B_MAX_BLOB_BYTES)} per revision)`,
+      reason: `this file is too large to compute in the browser (${formatBytes(oversized)}, limit ${formatBytes(limit)} per revision)`,
     };
   }
   return { available: true, downloadBytes: (meta.baseSize ?? 0) + (meta.headSize ?? 0) };
