@@ -130,12 +130,21 @@ describe("GET /repos/:handle/:name/filediff-meta — renamed files (#201)", () =
     const body = res.json();
     expect(body.baseSize).toBe(Buffer.byteLength(gltf(7)));
     expect(body.headSize).toBe(Buffer.byteLength(gltf(7)));
+    // Echoed so the Tier L hand-off knows this is a rename, not an added file.
+    expect(body.basePath).toBe("orig.gltf");
   });
 
   it("without basePath a rename reports no base blob (unchanged behaviour)", async () => {
     const res = await get(`path=moved/orig.gltf&sha=${renameSha}`);
     expect(res.statusCode).toBe(200);
     expect(res.json().baseSize).toBeNull();
+    expect(res.json().basePath).toBeNull();
+  });
+
+  it("reports no basePath when it names the file's own path", async () => {
+    const res = await get(`path=model.gltf&sha=${headSha}&basePath=model.gltf`);
+    expect(res.statusCode).toBe(200);
+    expect(res.json().basePath).toBeNull();
   });
 });
 
@@ -192,7 +201,7 @@ describe("GET /repos/:handle/:name/filediff-meta", () => {
   });
 
   // Regression (#66 P4 review): the client pastes headSha into the Tier-L
-  // `forge diff --web <base>..<head>` command and abbreviates it, and keys its
+  // `forge diff --web <base>..<head> -- <path>` command and abbreviates it, and keys its
   // meta cache on it. Echoing back a branch name corrupted both.
   it("resolves a branch ref to its commit SHA", async () => {
     const res = await get(`path=model.gltf&sha=feature`);
