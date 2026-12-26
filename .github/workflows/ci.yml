@@ -64,6 +64,41 @@ jobs:
       - name: Run web tests
         run: npm run test -w @forgehub/web
 
+  # The Tier L panel hands people a `forge diff --web` command to paste. Its
+  # text is unit-tested above; this runs it through the forge people actually
+  # download, so a command forge refuses fails here instead of in their
+  # terminal (#357).
+  forge-command:
+    name: Tier L command against forge
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Download the latest forge release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/forge" && cd "$RUNNER_TEMP/forge"
+          gh release download -R ForgeHubProject/forge --pattern 'forge_*_linux_amd64' --pattern SHA256SUMS.txt
+          sha256sum --ignore-missing -c SHA256SUMS.txt
+          mv forge_*_linux_amd64 forge && chmod +x forge && ./forge --version
+
+      - name: Run the Tier L command test
+        working-directory: apps/web
+        env:
+          FORGE_BIN: ${{ runner.temp }}/forge/forge
+        run: npx vitest run src/__tests__/forgeCommand.real.test.ts
+
   typecheck:
     name: Type check
     runs-on: ubuntu-latest
