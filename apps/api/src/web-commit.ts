@@ -1,10 +1,13 @@
 import { execFile as execFileCb } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { bareRepoPathFromKey } from "./git-storage.js";
 import type { CommitAuthor } from "./git-utils.js";
+import { lfsPointerText, parseLfsPointer } from "./lfs/pointers.js";
+import type { LfsFile, LfsStoreRefusal } from "./lfs/store.js";
 
 const execFile = promisify(execFileCb);
 const MAX = 64 * 1024 * 1024;
@@ -30,11 +33,28 @@ export type WebCommitInput = {
   changes: FileChange[];
   message: string;
   author: CommitAuthor;
+  /**
+   * Stores the files `.gitattributes` sends to Git LFS (#344); the commit then
+   * holds their pointers. Without it, every file goes into git as it is.
+   */
+  storeLfs?: (files: LfsFile[]) => Promise<LfsStoreRefusal | null>;
 };
 
 export type WebCommitResult =
-  | { ok: true; sha: string; parent: string | null }
-  | { ok: false; reason: "moved" | "exists" | "missing" | "unchanged" | "invalid"; detail?: string };
+  | { ok: true; sha: string; parent: string | null; /** The files stored in Git LFS. */ lfs: string[] }
+  | { ok: false; reason: "moved" | "exists" | "missing" | "unchanged" | "invalid"; detail?: string }
+  | { ok: false; reason: "lfs"; status: LfsStoreRefusal["status"]; detail: string };
+
+/** The id git gives a blob of these bytes (SHA-1 repositories, as ForgeHub makes). */
+function blobId(content: Buffer): string {
+  return createHash("sha1").update(`blob ${content.length}\0`).update(content).digest("hex");
+}
+
+/** `.gitattributes` files say which paths go to Git LFS; they and `.lfsconfig` never go there themselves. */
+function isLfsControl(p: string): boolean {
+  const name = p.slice(p.lastIndexOf("/") + 1);
+  return name === ".gitattributes" || name === ".lfsconfig";
+}
 
 /**
  * A path a web commit may write: relative, no `.`/`..`/empty segments, never
@@ -50,10 +70,16 @@ export function cleanPath(input: string): string | null {
 
 /**
  * Commit `changes` on top of `base` and point `target` at it, without a working
- * tree: blobs are written with hash-object, the tree is built in a temporary
- * index from base's tree, and the ref moves with a compare-and-swap update-ref,
- * so a push that landed meanwhile is never overwritten. Server-side writes skip
- * the pre-receive hook, like merges do: the caller enforces branch protection.
+ * tree: the tree is built in a temporary index from base's tree, and the ref
+ * moves with a compare-and-swap update-ref, so a push that landed meanwhile is
+ * never overwritten. Server-side writes skip the pre-receive hook, like merges
+ * do: the caller enforces branch protection.
+ *
+ * New content is staged by its blob id and written once every change is in,
+ * because only then are the commit's `.gitattributes` known: a file they give
+ * `filter=lfs` is stored through `storeLfs` and committed as its pointer, as
+ * `git lfs` does on a desktop (#344). Empty files and files that are pointers
+ * already stay as they are, as they do with `git lfs`.
  */
 export async function commitChanges(storageKey: string, input: WebCommitInput): Promise<WebCommitResult> {
   const repoPath = bareRepoPathFromKey(storageKey);
@@ -102,9 +128,38 @@ export async function commitChanges(storageKey: string, input: WebCommitInput): 
       await writeFile(file, content);
       return git(["hash-object", "-w", "--", file]);
     };
+    /** Content staged by id but not written yet, and the paths it was staged at. */
+    const pending = new Map<string, Buffer>();
+    const stagedPaths = new Set<string>();
+    const stage = async (content: Buffer, p: string): Promise<string> => {
+      // check-attr reads .gitattributes from the index: those are written now.
+      if (isLfsControl(p)) return writeBlob(content);
+      const sha = blobId(content);
+      pending.set(sha, content);
+      stagedPaths.add(p);
+      return sha;
+    };
     const put = (mode: string, sha: string, p: string) =>
       git(["update-index", "--add", "--cacheinfo", `${mode},${sha},${p}`], env);
     const remove = (p: string) => git(["update-index", "--force-remove", "--", p], env);
+    /** Of `paths`, those the commit's own `.gitattributes` (in the index) give `filter=lfs`. */
+    const lfsTracked = (paths: string[]) =>
+      new Promise<Set<string>>((resolve, reject) => {
+        const child = execFileCb(
+          "git",
+          ["--git-dir", repoPath, "check-attr", "--cached", "-z", "--stdin", "filter"],
+          { cwd: repoPath, maxBuffer: MAX, env: { ...process.env, ...env } },
+          (err, stdout) => {
+            if (err) return reject(err);
+            // <path> NUL filter NUL <value> NUL, for each path.
+            const fields = stdout.split("\0");
+            const tracked = new Set<string>();
+            for (let i = 0; i + 2 < fields.length; i += 3) if (fields[i + 2] === "lfs") tracked.add(fields[i]!);
+            resolve(tracked);
+          },
+        );
+        child.stdin!.end(paths.map((p) => `${p}\0`).join(""));
+      });
 
     for (const change of input.changes) {
       const target = cleanPath(change.path);
@@ -122,13 +177,55 @@ export async function commitChanges(storageKey: string, input: WebCommitInput): 
         if (from !== target && (await entryAt(target))) {
           return { ok: false, reason: "exists", detail: `'${target}' already exists` };
         }
-        const sha = change.content ? await writeBlob(change.content) : old.sha;
+        const sha = change.content ? await stage(change.content, target) : old.sha;
         await remove(from);
         await put(old.mode, sha, target);
       } else {
         const old = await entryAt(target);
-        await put(old?.mode ?? "100644", await writeBlob(change.content), target);
+        await put(old?.mode ?? "100644", await stage(change.content, target), target);
       }
+    }
+
+    // The staged paths the commit still holds (a later change may have removed one).
+    const staged: { mode: string; sha: string; path: string }[] = [];
+    if (stagedPaths.size > 0) {
+      const out = await git(["ls-files", "--stage", "-z", "--", ...stagedPaths], { ...env, GIT_LITERAL_PATHSPECS: "1" });
+      for (const record of out.split("\0")) {
+        const m = /^(\d+) ([0-9a-f]{40}) \d\t(.*)$/s.exec(record);
+        if (m && pending.has(m[2]!)) staged.push({ mode: m[1]!, sha: m[2]!, path: m[3]! });
+      }
+    }
+
+    const lfs: string[] = [];
+    const candidates = input.storeLfs
+      ? staged.filter((e) => {
+          const content = pending.get(e.sha)!;
+          return content.length > 0 && !parseLfsPointer(content);
+        })
+      : [];
+    if (input.storeLfs && candidates.length > 0) {
+      const tracked = await lfsTracked(candidates.map((e) => e.path));
+      const toLfs = candidates.filter((e) => tracked.has(e.path));
+      const files: LfsFile[] = toLfs.map((e) => {
+        const content = pending.get(e.sha)!;
+        return { path: e.path, oid: createHash("sha256").update(content).digest("hex"), content };
+      });
+      if (files.length > 0) {
+        const refused = await input.storeLfs(files);
+        if (refused) return { ok: false, reason: "lfs", ...refused };
+        for (const [i, e] of toLfs.entries()) {
+          const file = files[i]!;
+          const pointer = await writeBlob(Buffer.from(lfsPointerText(file.oid, file.content.length)));
+          await put(e.mode, pointer, e.path);
+          lfs.push(e.path);
+        }
+      }
+    }
+    // Everything else goes into git as it is.
+    const inLfs = new Set(lfs);
+    for (const sha of new Set(staged.filter((e) => !inLfs.has(e.path)).map((e) => e.sha))) {
+      const written = await writeBlob(pending.get(sha)!);
+      if (written !== sha) throw new Error(`git stored a blob as ${written}, not the ${sha} it was staged as`);
     }
 
     let tree: string;
@@ -155,7 +252,7 @@ export async function commitChanges(storageKey: string, input: WebCommitInput): 
     }
     // A first commit into an empty repo names its default branch.
     if (!parent) await git(["symbolic-ref", "HEAD", `refs/heads/${input.target}`]).catch(() => {});
-    return { ok: true, sha, parent: parent || null };
+    return { ok: true, sha, parent: parent || null, lfs };
   } finally {
     await rm(work, { recursive: true, force: true });
   }
