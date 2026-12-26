@@ -101,6 +101,20 @@ db_provider() {
   esac
 }
 
+# The provider is baked into schema.prisma at build time (DATABASE_PROVIDER build-arg).
+# A URL for any other provider dies in Prisma with a P1012 that reads like a schema
+# problem and lands on the --accept-data-loss advice below; say what is wrong instead.
+SCHEMA_PROVIDER="$(sed -n '/^datasource /,/^}/s/^[[:space:]]*provider[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' /repo/apps/api/prisma/schema.prisma)"
+if [ "$SCHEMA_PROVIDER" != "$(db_provider)" ]; then
+  cat >&2 <<EOF
+ForgeHub: DATABASE_URL is $(db_provider) but this image was built for ${SCHEMA_PROVIDER:-an unknown provider}.
+
+Pull the matching tag (latest, latest-postgres, latest-mysql) or rebuild with
+--build-arg DATABASE_PROVIDER=$(db_provider). Nothing was written to the database.
+EOF
+  exit 1
+fi
+
 # ── Wait for external DB to accept TCP connections ────────────────────────────
 # SQLite is local — nothing to wait for.  PostgreSQL/MySQL containers need a
 # few seconds to initialise; we probe the TCP port rather than shipping extra

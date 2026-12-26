@@ -3083,6 +3083,7 @@ export type ServerInfo = {
   sshEnabled: boolean;
   sshPort: number | null;
   sshHost: string | null;
+  sshUser: string | null;
   /** SHA256 fingerprint of the server's SSH host key, for known_hosts verification. Null when SSH is off or key not yet generated. */
   sshFingerprint: string | null;
   /**
@@ -3108,19 +3109,22 @@ export async function getServerInfo(): Promise<ServerInfo> {
  * Build the SSH clone URL shown in the clone box (issue #116). The port comes
  * from server config; the host uses the server's explicit override when set,
  * otherwise the browser's current hostname. On the standard port 22 the URL is
- * the scp-style `git@host:owner/repo.git` — no port, no `ssh://`, what every
- * git host shows; any other port needs the `ssh://` form to carry it.
+ * the scp-style `forge@host:owner/repo.git` — no port, no `ssh://`, what every
+ * git host shows; any other port needs the `ssh://` form to carry it. The account
+ * is the server's (FORGEHUB_SSH_USER), `forge` when it says nothing.
  */
 export function sshCloneUrl(opts: {
   handle: string;
   repoName: string;
   sshPort: number;
   sshHost?: string | null;
+  sshUser?: string | null;
   hostname: string;
 }): string {
   const host = opts.sshHost || opts.hostname;
-  if (opts.sshPort === 22) return `git@${host}:${opts.handle}/${opts.repoName}.git`;
-  return `ssh://git@${host}:${opts.sshPort}/${opts.handle}/${opts.repoName}.git`;
+  const user = opts.sshUser || "forge";
+  if (opts.sshPort === 22) return `${user}@${host}:${opts.handle}/${opts.repoName}.git`;
+  return `ssh://${user}@${host}:${opts.sshPort}/${opts.handle}/${opts.repoName}.git`;
 }
 
 // ─── Profiles: avatar + contribution graph (issue #115) ────────────────────────

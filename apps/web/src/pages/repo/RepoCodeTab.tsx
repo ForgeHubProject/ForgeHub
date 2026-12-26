@@ -97,9 +97,9 @@ function BookIcon() {
 }
 
 // ── clone dropdown ────────────────────────────────────────────────────────────
-function CloneDropdown({ token, handle, repoName, visibility, currentRef, sshPort, sshHost }: {
+function CloneDropdown({ token, handle, repoName, visibility, currentRef, sshPort, sshHost, sshUser }: {
   token: string; handle: string; repoName: string; visibility: string; currentRef: string;
-  sshPort?: number | null; sshHost?: string | null;
+  sshPort?: number | null; sshHost?: string | null; sshUser?: string | null;
 }) {
   const { toast } = useToast();
   // SSH is offered only when the server config exposes a port (issue #116). The
@@ -108,7 +108,7 @@ function CloneDropdown({ token, handle, repoName, visibility, currentRef, sshPor
   const hostname = typeof window !== "undefined" ? window.location.hostname : "localhost";
   const origin = typeof window !== "undefined" ? window.location.origin : "http://localhost";
   const httpsUrl = httpsCloneUrl({ apiBase: API_BASE, origin, handle, repoName });
-  const sshUrl = sshEnabled ? sshCloneUrl({ handle, repoName, sshPort, sshHost, hostname }) : "";
+  const sshUrl = sshEnabled ? sshCloneUrl({ handle, repoName, sshPort, sshHost, sshUser, hostname }) : "";
   const [protocol, setProtocol] = useState<"https" | "ssh">("https");
   const [downloading, setDownloading] = useState(false);
 
@@ -677,7 +677,7 @@ function TreeView({ token, handle, repoName, repo, branches, defaultBranch, curr
             </DropdownItem>
           </DropdownMenu>
         )}
-        <CloneDropdown token={token} handle={handle} repoName={repoName} visibility={repo.visibility} currentRef={currentRef} sshPort={repo.sshPort} sshHost={repo.sshHost} />
+        <CloneDropdown token={token} handle={handle} repoName={repoName} visibility={repo.visibility} currentRef={currentRef} sshPort={repo.sshPort} sshHost={repo.sshHost} sshUser={repo.sshUser} />
       </div>
 
       {/* File tree */}
@@ -702,6 +702,7 @@ function TreeView({ token, handle, repoName, repo, branches, defaultBranch, curr
           defaultBranch={defaultBranch}
           sshPort={repo.sshPort}
           sshHost={repo.sshHost}
+          sshUser={repo.sshUser}
           canPush={canWrite}
         />
       ) : error ? (

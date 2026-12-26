@@ -83,11 +83,11 @@ function fromDbCollaboratorRole(role: CollaboratorRole): "reader" | "writer" {
  * else FORGEHUB_SSH_PORT — see ssh/config.ts);
  * null means the SSH transport is disabled and the web hides the SSH option.
  * `sshHost` is an optional explicit override (FORGEHUB_SSH_HOST) — when null the
- * web falls back to the browser's current hostname.
+ * web falls back to the browser's current hostname. `sshUser` is the account in the URL.
  */
-function sshCloneConfig(): { sshPort: number | null; sshHost: string | null } {
-  const { sshPort, sshHost } = sshClientConfig();
-  return { sshPort, sshHost };
+function sshCloneConfig(): { sshPort: number | null; sshHost: string | null; sshUser: string | null } {
+  const { sshPort, sshHost, sshUser } = sshClientConfig();
+  return { sshPort, sshHost, sshUser };
 }
 
 /** A repo reference in a fork chain: the owner handle + repo name to link to. */

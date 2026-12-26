@@ -2,8 +2,10 @@
 # Serve ForgeHub's git over the host's standard SSH port 22, keeping sshd for
 # administration. Run as root on the host that runs ForgeHub. Idempotent.
 #
-#   sudo ./install.sh [listen-port]      listen-port: where ForgeHub's built-in SSH
-#                                        server listens on loopback (default 2222)
+#   sudo ./install.sh [listen-port] [account]
+#     listen-port: where ForgeHub's built-in SSH server listens on loopback (default 2222)
+#     account:     the user clients connect as (default forge); give ForgeHub the same
+#                  name in FORGEHUB_SSH_USER
 #
 # Afterwards set, for the ForgeHub container (see the end of this script's output):
 #   FORGEHUB_SSH_PORT, FORGEHUB_SSH_PUBLIC_PORT=22, FORGEHUB_SSH_FORWARD_KEY
@@ -14,6 +16,9 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 port=${1:-2222}
 case $port in ''|*[!0-9]*) echo "listen-port must be a number" >&2; exit 1 ;; esac
+user=${2:-forge}
+case $user in [a-z_]*) ;; *) echo "account must be a lowercase user name" >&2; exit 1 ;; esac
+case $user in *[!a-z0-9_-]*) echo "account must be a lowercase user name" >&2; exit 1 ;; esac
 
 # Tools the scripts need. Install rather than ask the admin to.
 need=""
@@ -28,22 +33,22 @@ if [ -n "$need" ]; then
   else echo "install an OpenSSH client and coreutils, then rerun" >&2; exit 1; fi
 fi
 
-# The account git clients connect as. Locked password (sshd refuses '!' accounts)
+# The account clients connect as. Locked password (sshd refuses '!' accounts)
 # and a real shell (sshd runs the forced command through it).
-if ! id git >/dev/null 2>&1; then
-  useradd --system --create-home --home-dir /var/lib/forgehub-git --shell /bin/sh git
+if ! id "$user" >/dev/null 2>&1; then
+  useradd --system --create-home --home-dir "/var/lib/forgehub-$user" --shell /bin/sh "$user"
 fi
-usermod -p '*' git
+usermod -p '*' "$user"
 
-install -d -m 0750 -o root -g git /etc/forgehub
+install -d -m 0750 -o root -g "$user" /etc/forgehub
 if [ ! -f /etc/forgehub/forward_key ]; then
   ssh-keygen -q -t ed25519 -N '' -C forgehub-forward -f /etc/forgehub/forward_key
 fi
-chown root:git /etc/forgehub/forward_key /etc/forgehub/forward_key.pub
+chown "root:$user" /etc/forgehub/forward_key /etc/forgehub/forward_key.pub
 chmod 0640 /etc/forgehub/forward_key
 chmod 0644 /etc/forgehub/forward_key.pub
 touch /etc/forgehub/known_hosts
-chown git:git /etc/forgehub/known_hosts
+chown "$user:$user" /etc/forgehub/known_hosts
 chmod 0644 /etc/forgehub/known_hosts
 
 cat > /etc/forgehub/ssh.conf <<CONF
@@ -89,7 +94,8 @@ if ! grep -qE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/' "$main"
   { echo 'Include /etc/ssh/sshd_config.d/*.conf'; cat "$main.forgehub-backup"; } > "$main"
 fi
 install -d -m 0755 /etc/ssh/sshd_config.d
-install -m 0644 "$here/sshd_config.forgehub" /etc/ssh/sshd_config.d/forgehub.conf
+sed "s/^Match User forge\$/Match User $user/; s/^\(    AuthorizedKeysCommandUser \)forge\$/\1$user/" "$here/sshd_config.forgehub" > /etc/ssh/sshd_config.d/forgehub.conf
+chmod 0644 /etc/ssh/sshd_config.d/forgehub.conf
 
 # Never reload sshd into a broken config: that would lock the admin out.
 if ! sshd -t; then
@@ -126,8 +132,9 @@ Host side is ready. Now configure ForgeHub (e.g. in .env):
   FORGEHUB_SSH_BIND=127.0.0.1
   FORGEHUB_SSH_FORWARD_KEY="$(cat /etc/forgehub/forward_key.pub)"
   FORGEHUB_SSH_HOST_FINGERPRINTS="$host_fps"
+  FORGEHUB_SSH_USER=$user
 
 then restart ForgeHub. Test from another machine:
 
-  git clone git@<this-host>:<owner>/<repo>.git
+  forge clone $user@<this-host>:<owner>/<repo>.git
 OUT
