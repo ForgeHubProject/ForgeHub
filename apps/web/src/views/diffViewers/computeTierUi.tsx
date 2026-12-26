@@ -172,6 +172,10 @@ export function ComputeTierPill({
     <span onClick={(e) => e.stopPropagation()} className="contents">
       <DropdownMenu
         width={300}
+        // The pill sits in a file card's header: sticky with a z-index on the
+        // commit page (the next card's header would paint over the menu) and
+        // inside an overflow-hidden card on the PR page (which would clip it).
+        portal
         trigger={
           <button
             type="button"
