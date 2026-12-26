@@ -111,6 +111,11 @@ export function FileDiffCard({
         aria-label={expanded ? `Collapse ${displayPath}` : `Expand ${displayPath}`}
         onClick={() => setExpanded((e) => !e)}
         onKeyDown={(e) => {
+          // Keys pressed on the header itself only. Enter/Space on a control
+          // inside it (the file link, the compute-tier pill) bubbles up here
+          // too, and toggling + preventDefault would collapse the card and
+          // swallow that control's own action (open the file, open the menu).
+          if (e.target !== e.currentTarget) return;
           if (e.key === "Enter" || e.key === " ") {
             e.preventDefault();
             setExpanded((x) => !x);
