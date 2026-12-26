@@ -125,11 +125,6 @@ export async function getFileSemanticDiff(
 export type FileDiffMeta = {
   handlerId: string;
   path: string;
-  /**
-   * Where the file lived at the base, when a rename moved it; null otherwise.
-   * Absent from a server older than the Tier L command fix (#357).
-   */
-  basePath?: string | null;
   baseSha: string | null;
   headSha: string;
   /** Exact blob byte counts — what Tier B would download. Null when absent. */

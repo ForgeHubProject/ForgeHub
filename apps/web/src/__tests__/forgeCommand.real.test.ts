@@ -90,6 +90,7 @@ describe.skipIf(!FORGE_BIN || process.platform === "win32")("Tier L command agai
           "scenes/my $cene.fake": "base spaced\n",
           "-dash.fake": "base dash\n",
           "gone.fake": "base gone\n",
+          "old/name.fake": "renamed model\n",
         },
         "base",
       ),
@@ -102,6 +103,8 @@ describe.skipIf(!FORGE_BIN || process.platform === "win32")("Tier L command agai
           "-dash.fake": "head dash\n",
           "gone.fake": null,
           "added.fake": "head added\n",
+          "old/name.fake": null,
+          "new/name.fake": "renamed model\n",
         },
         "head",
       ),
@@ -151,7 +154,7 @@ describe.skipIf(!FORGE_BIN || process.platform === "win32")("Tier L command agai
   }
 
   const handoff = (path: string) => {
-    const h = forgeHandoff({ path, basePath: null, baseSha: shas[0], headSha: shas[1] });
+    const h = forgeHandoff({ path, baseSha: shas[0], headSha: shas[1] });
     if (h.command === undefined) throw new Error(h.unavailable);
     return h.command;
   };
@@ -174,5 +177,11 @@ describe.skipIf(!FORGE_BIN || process.platform === "win32")("Tier L command agai
   it("serves a deleted file with no head and an added file with no base", async () => {
     expect(await serve(handoff("gone.fake"))).toEqual({ base: "base gone\n", head: null });
     expect(await serve(handoff("added.fake"))).toEqual({ base: null, head: "head added\n" });
+  }, 30_000);
+
+  // Tier L doesn't trace a rename back: at its new path the base has nothing,
+  // so forge shows the file as new.
+  it("serves a renamed file at its new path as a new file", async () => {
+    expect(await serve(handoff("new/name.fake"))).toEqual({ base: null, head: "renamed model\n" });
   }, 30_000);
 });

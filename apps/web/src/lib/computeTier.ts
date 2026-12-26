@@ -188,22 +188,19 @@ export type ForgeHandoff = { command: string; unavailable?: never } | { command?
 /**
  * The Tier L hand-off for a file, or why one forge command can't compute it.
  *
- * Two diffs have no command yet (#357), and offering a near miss would show a
- * wrong diff rather than fail:
- *   - a root commit has no parent to compare against, and forge takes neither
- *     the empty tree nor `<sha>^!` as a base; with one revision it compares
- *     that revision against the working tree, which is a different diff;
- *   - a rename keeps one path per side, and `forge diff --web` takes exactly
- *     one path, so the new path alone reads as an added file.
+ * An added file needs nothing special: the base has no file at the path, so
+ * forge shows everything in it as new. A renamed file is the same, compared at
+ * its new path: Tier L shows it as a new file rather than tracing it back to
+ * the old one.
+ *
+ * A root commit has no base revision to name. `forge diff` takes neither the
+ * empty tree nor `<sha>^!` as one, and with a single revision it compares that
+ * revision against the working tree, which is a different diff. Until forge
+ * can show a commit's change in the browser (#357), the panel says so.
  */
-export function forgeHandoff(
-  meta: Pick<FileDiffMeta, "path" | "basePath" | "baseSha" | "headSha">,
-): ForgeHandoff {
+export function forgeHandoff(meta: Pick<FileDiffMeta, "path" | "baseSha" | "headSha">): ForgeHandoff {
   if (!meta.baseSha) {
     return { unavailable: "forge can't compare a file in a repository's first commit yet." };
-  }
-  if (meta.basePath && meta.basePath !== meta.path) {
-    return { unavailable: `forge can't compare a renamed file yet (this one was ${meta.basePath}).` };
   }
   return { command: forgeDiffCommand(meta.path, meta.baseSha, meta.headSha) };
 }

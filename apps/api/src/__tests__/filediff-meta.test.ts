@@ -130,21 +130,12 @@ describe("GET /repos/:handle/:name/filediff-meta — renamed files (#201)", () =
     const body = res.json();
     expect(body.baseSize).toBe(Buffer.byteLength(gltf(7)));
     expect(body.headSize).toBe(Buffer.byteLength(gltf(7)));
-    // Echoed so the Tier L hand-off knows this is a rename, not an added file.
-    expect(body.basePath).toBe("orig.gltf");
   });
 
   it("without basePath a rename reports no base blob (unchanged behaviour)", async () => {
     const res = await get(`path=moved/orig.gltf&sha=${renameSha}`);
     expect(res.statusCode).toBe(200);
     expect(res.json().baseSize).toBeNull();
-    expect(res.json().basePath).toBeNull();
-  });
-
-  it("reports no basePath when it names the file's own path", async () => {
-    const res = await get(`path=model.gltf&sha=${headSha}&basePath=model.gltf`);
-    expect(res.statusCode).toBe(200);
-    expect(res.json().basePath).toBeNull();
   });
 });
 

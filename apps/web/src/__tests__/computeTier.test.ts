@@ -346,17 +346,11 @@ describe("forgeHandoff (Tier L: a command, or why there is none)", () => {
     expect(h.unavailable).toMatch(/first commit/);
   });
 
-  // `-- <new path>` alone reads as an added file: base 404 in forge's page.
-  it("has no command for a rename, and names the old path", () => {
-    const h = forgeHandoff(meta({ path: "moved/model.gltf", basePath: "scene/model.gltf" }));
-    expect(h.command).toBeUndefined();
-    expect(h.unavailable).toMatch(/renamed/);
-    expect(h.unavailable).toContain("scene/model.gltf");
-  });
-
-  it("treats a basePath equal to the path, or absent, as no rename", () => {
-    expect(forgeHandoff(meta({ basePath: "scene/model.gltf" })).command).toBeDefined();
-    expect(forgeHandoff(meta({ basePath: null })).command).toBeDefined();
-    expect(forgeHandoff(meta({ basePath: undefined })).command).toBeDefined();
+  // A rename is compared at its new path, where the base has nothing, so forge
+  // shows it as a new file; Tier L doesn't trace it back to the old path.
+  it("gives a renamed file the command for its new path", () => {
+    expect(forgeHandoff(meta({ path: "moved/model.gltf", baseSize: null }))).toEqual({
+      command: `forge diff --web ${"a".repeat(12)}..${"b".repeat(12)} -- moved/model.gltf`,
+    });
   });
 });
