@@ -8,7 +8,8 @@ import {
   buildMismatch,
   clearTierPreference,
   forgeDiffCommand,
-  forgeHandoff,
+  forgeCommand,
+  forgeShowCommand,
   formatBytes,
   getGlobalTierPreference,
   getTierPreference,
@@ -333,33 +334,44 @@ describe("forgeDiffCommand (Tier L hand-off)", () => {
   });
 });
 
-describe("forgeHandoff (Tier L: a command, or why there is none)", () => {
-  it("gives the command for an edited file", () => {
-    expect(forgeHandoff(meta())).toEqual({
-      command: `forge diff --web ${"a".repeat(12)}..${"b".repeat(12)} -- scene/model.gltf`,
-    });
+describe("forgeShowCommand (Tier L for one commit)", () => {
+  it("names the commit, then the path after --", () => {
+    expect(forgeShowCommand("scene/model.gltf", "c".repeat(40))).toBe(`forge show --web ${"c".repeat(12)} -- scene/model.gltf`);
+  });
+
+  it("quotes a path the way forgeDiffCommand does", () => {
+    expect(forgeShowCommand('my $cene/"a".gltf', "main")).toBe('forge show --web main -- "my \\$cene/\\"a\\".gltf"');
+    expect(forgeShowCommand("-v.gltf", "main")).toBe("forge show --web main -- -v.gltf");
+  });
+});
+
+describe("forgeCommand (the Tier L command for a file)", () => {
+  it("gives the diff command for an edited file", () => {
+    expect(forgeCommand(meta())).toBe(`forge diff --web ${"a".repeat(12)}..${"b".repeat(12)} -- scene/model.gltf`);
   });
 
   // An added or deleted file still has a base commit; forge serves the missing
   // side as absent, which is the right diff.
-  it("gives the command for an added file (base commit, no base blob)", () => {
-    expect(forgeHandoff(meta({ baseSize: null })).command).toBeDefined();
+  it("gives the diff command for an added file (base commit, no base blob)", () => {
+    expect(forgeCommand(meta({ baseSize: null }))).toBe(
+      `forge diff --web ${"a".repeat(12)}..${"b".repeat(12)} -- scene/model.gltf`,
+    );
   });
 
-  // The old fallback, `forge diff --web <path>`, compared HEAD with the
-  // working tree: a different diff, and a wrong one whenever the clone had
-  // local changes or another branch checked out.
-  it("has no command for a root commit, and says why", () => {
-    const h = forgeHandoff(meta({ baseSha: null, baseSize: null }));
-    expect(h.command).toBeUndefined();
-    expect(h.unavailable).toMatch(/first commit/);
+  // A root commit has no base to name. The old fallback, `forge diff --web
+  // <path>`, compared HEAD with the working tree: a different diff, and a
+  // wrong one whenever the clone had local changes or another branch out.
+  it("gives a root commit forge show, which compares it with nothing", () => {
+    expect(forgeCommand(meta({ baseSha: null, baseSize: null }))).toBe(
+      `forge show --web ${"b".repeat(12)} -- scene/model.gltf`,
+    );
   });
 
   // A rename is compared at its new path, where the base has nothing, so forge
   // shows it as a new file; Tier L doesn't trace it back to the old path.
   it("gives a renamed file the command for its new path", () => {
-    expect(forgeHandoff(meta({ path: "moved/model.gltf", baseSize: null }))).toEqual({
-      command: `forge diff --web ${"a".repeat(12)}..${"b".repeat(12)} -- moved/model.gltf`,
-    });
+    expect(forgeCommand(meta({ path: "moved/model.gltf", baseSize: null }))).toBe(
+      `forge diff --web ${"a".repeat(12)}..${"b".repeat(12)} -- moved/model.gltf`,
+    );
   });
 });

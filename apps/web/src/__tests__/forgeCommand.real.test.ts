@@ -7,8 +7,8 @@
  * as the panel shows it, in a clone, and checks that forge serves the two
  * revisions the diff page compared.
  *
- * It needs a forge build: set FORGE_BIN to one (CI downloads the latest
- * release). Without it the suite is skipped. The handler and renderer are
+ * It needs a forge build, 1.1 or later for `forge show --web`: set FORGE_BIN
+ * to one (CI downloads the latest release). Without it the suite is skipped. The handler and renderer are
  * stand-ins installed into a throwaway HOME, so no network and no real FHR
  * handler is involved, and the machine's own ~/.forge is never touched.
  */
@@ -17,7 +17,7 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync }
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { forgeHandoff } from "../lib/computeTier";
+import { forgeCommand } from "../lib/computeTier";
 
 const FORGE_BIN = process.env.FORGE_BIN;
 
@@ -153,11 +153,7 @@ describe.skipIf(!FORGE_BIN || process.platform === "win32")("Tier L command agai
     }
   }
 
-  const handoff = (path: string) => {
-    const h = forgeHandoff({ path, baseSha: shas[0], headSha: shas[1] });
-    if (h.command === undefined) throw new Error(h.unavailable);
-    return h.command;
-  };
+  const handoff = (path: string) => forgeCommand({ path, baseSha: shas[0], headSha: shas[1] });
 
   it("serves both revisions of an edited file, not the working tree", async () => {
     expect(await serve(handoff("model.fake"))).toEqual({ base: "base model\n", head: "head model\n" });
@@ -183,5 +179,13 @@ describe.skipIf(!FORGE_BIN || process.platform === "win32")("Tier L command agai
   // so forge shows the file as new.
   it("serves a renamed file at its new path as a new file", async () => {
     expect(await serve(handoff("new/name.fake"))).toEqual({ base: null, head: "renamed model\n" });
+  }, 30_000);
+
+  // The first commit has no base revision: the panel gives `forge show`,
+  // which compares the commit with nothing, so the file reads as new.
+  it("serves a file in the first commit as wholly new", async () => {
+    const command = forgeCommand({ path: "model.fake", baseSha: null, headSha: shas[0] });
+    expect(command).toMatch(/^forge show --web /);
+    expect(await serve(command)).toEqual({ base: null, head: "base model\n" });
   }, 30_000);
 });
