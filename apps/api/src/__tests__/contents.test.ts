@@ -3,7 +3,7 @@
  * The commit mechanics are web-commit.test.ts's; here, the route's rules:
  * who may commit, protected branches, sizes, and the push follow-ups.
  */
-import { vi, describe, it, expect, beforeAll, afterAll, beforeEach } from "vitest";
+import { vi, describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from "vitest";
 
 vi.mock("../prisma.js", () => ({
   prisma: {
@@ -13,6 +13,14 @@ vi.mock("../prisma.js", () => ({
     personalAccessToken: { findUnique: vi.fn(), update: vi.fn() },
     // Git LFS locks (#305): none, unless a test says otherwise.
     lfsLock: { findMany: vi.fn(async () => []) },
+    // Git LFS storage (#344): the owner stores nothing yet, unless a test says otherwise.
+    lfsObject: {
+      upsert: vi.fn(async () => ({})),
+      updateMany: vi.fn(async () => ({ count: 0 })),
+      aggregate: vi.fn(async () => ({ _sum: { size: null } })),
+      findMany: vi.fn(async () => []),
+    },
+    repoLfsObject: { upsert: vi.fn(async () => ({})) },
   },
 }));
 vi.mock("../git-push-shared.js", async (importOriginal) => ({
@@ -21,12 +29,14 @@ vi.mock("../git-push-shared.js", async (importOriginal) => ({
 }));
 
 import { execFile as execFileCb } from "node:child_process";
+import { createHash } from "node:crypto";
 import { promisify } from "node:util";
 import type { FastifyInstance } from "fastify";
 import { prisma } from "../prisma.js";
 import { runPostReceiveEffects } from "../git-push-shared.js";
 import { createTestRepo, makeCommit, type TestRepo } from "./helpers/git.js";
 import { authHeader, createTestServer } from "./helpers/server.js";
+import { lfsObjectSize } from "../git-storage.js";
 
 const execFile = promisify(execFileCb);
 const OWNER = "user-owner";
@@ -117,5 +127,55 @@ describe("POST /repos/:handle/:name/contents", () => {
     expect((await post({ branch: "main", message: "x", changes: [{ path: "a", content: "a" }] }, null)).statusCode).toBe(401);
     const stranger = await authHeader(app, "stranger");
     expect((await post({ branch: "main", message: "x", changes: [{ path: "a", content: "a" }] }, stranger)).statusCode).toBe(403);
+  });
+});
+
+describe("POST /contents with Git LFS (#344)", () => {
+  const PSD = Buffer.concat([Buffer.from("8BPS"), Buffer.alloc(40_000, 5)]);
+  const oid = createHash("sha256").update(PSD).digest("hex");
+  const upload = (path: string, bytes = PSD) =>
+    post({ branch: "main", message: `Upload ${path}`, changes: [{ path, content: bytes.toString("base64"), encoding: "base64" }] });
+
+  beforeAll(async () => {
+    const res = await post({ branch: "main", message: "Track psd", changes: [{ path: ".gitattributes", content: "*.psd filter=lfs diff=lfs merge=lfs -text\n" }] });
+    expect(res.statusCode).toBe(201);
+  });
+  afterEach(() => {
+    delete process.env["FORGEHUB_LFS"];
+    delete process.env["FORGEHUB_LFS_MAX_OBJECT_BYTES"];
+    delete process.env["FORGEHUB_LFS_QUOTA_BYTES"];
+  });
+
+  it("stores the upload as an LFS object linked to the repository, and commits its pointer", async () => {
+    const res = await upload("art/poster.psd");
+    expect(res.statusCode).toBe(201);
+    expect(res.json().lfs).toEqual(["art/poster.psd"]);
+    expect(await show("main", "art/poster.psd")).toBe(`version https://git-lfs.github.com/spec/v1\noid sha256:${oid}\nsize ${PSD.length}\n`);
+    expect(await lfsObjectSize(oid)).toBe(PSD.length);
+    expect(prisma.repoLfsObject.upsert).toHaveBeenCalledWith(expect.objectContaining({ create: { repoId: "repo-1", oid } }));
+  });
+
+  it("refuses a file over the server's LFS limit with 413, and one over the owner's cap with 507", async () => {
+    process.env["FORGEHUB_LFS_MAX_OBJECT_BYTES"] = "1000";
+    const big = await upload("art/big.psd");
+    expect(big.statusCode).toBe(413);
+    expect(big.json()).toMatchObject({ reason: "lfs", error: expect.stringContaining("'art/big.psd' is 39.1 KiB, over this server's limit of 1000 bytes") });
+    delete process.env["FORGEHUB_LFS_MAX_OBJECT_BYTES"];
+
+    process.env["FORGEHUB_LFS_QUOTA_BYTES"] = String(50_000);
+    vi.mocked(prisma.lfsObject.aggregate).mockResolvedValueOnce({ _sum: { size: BigInt(30_000) } } as never);
+    const capped = await upload("art/capped.psd", Buffer.concat([PSD, Buffer.from("capped")]));
+    expect(capped.statusCode).toBe(507);
+    expect(capped.json().error).toContain("over its limit of 48.8 KiB (29.3 KiB used)");
+    expect(await show("main", "art/poster.psd")).toContain("oid sha256:");
+    await expect(show("main", "art/capped.psd")).rejects.toThrow();
+  });
+
+  it("commits the file as it is with LFS turned off", async () => {
+    process.env["FORGEHUB_LFS"] = "off";
+    const res = await upload("art/plain.psd", Buffer.from("8BPS plain"));
+    expect(res.statusCode).toBe(201);
+    expect(res.json().lfs).toEqual([]);
+    expect(await show("main", "art/plain.psd")).toBe("8BPS plain");
   });
 });
