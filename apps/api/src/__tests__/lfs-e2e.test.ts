@@ -197,4 +197,29 @@ describe.skipIf(!HAVE_GIT_LFS)("Git LFS with the real git-lfs client", () => {
     const log = await git(["lfs", "ls-files", "--all", "--long"], again);
     expect(log.stdout.trim().split("\n")).toHaveLength(2);
   }, 60000);
+
+  // #350, over HTTPS: the server hands the hook its limit for files outside
+  // Git LFS. A file over it is refused with the fix; the same size in LFS is a
+  // pointer and goes through.
+  it("refuses a file over the limit outside Git LFS, and takes it in LFS", async () => {
+    process.env["FORGEHUB_MAX_FILE_BYTES_OUTSIDE_LFS"] = String(64 * 1024);
+    try {
+      const clone = await tempDir("fh-lfs-large-");
+      expect((await git(["clone", "-q", remote, clone])).code).toBe(0);
+      await writeFile(join(clone, "scan.ply"), randomBytes(100 * 1024));
+      await git(["add", "scan.ply"], clone);
+      await git(["commit", "-q", "-m", "Add the scan, outside LFS"], clone);
+      const refused = await git(["push", "origin", "main"], clone);
+      expect(refused.code).not.toBe(0);
+      expect(refused.stderr).toContain("scan.ply is 100 KiB, over this server's 64 KiB limit for files outside Git LFS.");
+      expect(refused.stderr).toContain('git lfs migrate import --include="*.ply"');
+
+      const migrated = await git(["lfs", "migrate", "import", "--include=*.ply"], clone);
+      expect(migrated.code, migrated.stderr).toBe(0);
+      const pushed = await git(["push", "origin", "main"], clone);
+      expect(pushed.code, `push:\n${pushed.stderr}`).toBe(0);
+    } finally {
+      delete process.env["FORGEHUB_MAX_FILE_BYTES_OUTSIDE_LFS"];
+    }
+  }, 60000);
 });

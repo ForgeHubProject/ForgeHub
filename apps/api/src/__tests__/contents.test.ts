@@ -144,6 +144,7 @@ describe("POST /contents with Git LFS (#344)", () => {
     delete process.env["FORGEHUB_LFS"];
     delete process.env["FORGEHUB_LFS_MAX_OBJECT_BYTES"];
     delete process.env["FORGEHUB_LFS_QUOTA_BYTES"];
+    delete process.env["FORGEHUB_MAX_FILE_BYTES_OUTSIDE_LFS"];
   });
 
   it("stores the upload as an LFS object linked to the repository, and commits its pointer", async () => {
@@ -169,6 +170,24 @@ describe("POST /contents with Git LFS (#344)", () => {
     expect(capped.json().error).toContain("over its limit of 48.8 KiB (29.3 KiB used)");
     expect(await show("main", "art/poster.psd")).toContain("oid sha256:");
     await expect(show("main", "art/capped.psd")).rejects.toThrow();
+  });
+
+  // #350: a web commit is held to the pre-receive hook's limit for files outside Git LFS.
+  it("refuses a file over the limit outside Git LFS, saying what to track; a tracked one goes to LFS", async () => {
+    process.env["FORGEHUB_MAX_FILE_BYTES_OUTSIDE_LFS"] = "10000";
+    const big = await upload("art/poster.png", PSD);
+    expect(big.statusCode).toBe(413);
+    expect(big.json()).toEqual({
+      reason: "large",
+      error:
+        "'art/poster.png' is 39.1 KiB: over this server's 9.8 KiB limit for files outside Git LFS. " +
+        "To keep it in Git LFS, add this line to .gitattributes, then upload again: *.png filter=lfs diff=lfs merge=lfs -text",
+    });
+    await expect(show("main", "art/poster.png")).rejects.toThrow();
+    // The same bytes where .gitattributes sends them to Git LFS: the commit holds a pointer.
+    const tracked = await upload("art/also.psd", PSD);
+    expect(tracked.statusCode).toBe(201);
+    expect(tracked.json().lfs).toEqual(["art/also.psd"]);
   });
 
   it("commits the file as it is with LFS turned off", async () => {

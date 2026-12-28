@@ -67,6 +67,20 @@ describe("GET /server/info", () => {
     expect((await app.inject({ method: "GET", url: "/server/info" })).json().githubLink).toBe(true);
   });
 
+  // #350: forge decides what's large by the server's own number.
+  it("reports the largest file a push may put outside Git LFS, null for none", async () => {
+    const info = async () => (await app.inject({ method: "GET", url: "/server/info" })).json().maxFileBytesOutsideLfs;
+    expect(await info()).toBe(100 * 1024 ** 2);
+    vi.stubEnv("FORGEHUB_MAX_FILE_BYTES_OUTSIDE_LFS", "1048576");
+    expect(await info()).toBe(1048576);
+    vi.stubEnv("FORGEHUB_MAX_FILE_BYTES_OUTSIDE_LFS", "off");
+    expect(await info()).toBeNull();
+    vi.stubEnv("FORGEHUB_MAX_FILE_BYTES_OUTSIDE_LFS", "");
+    vi.stubEnv("FORGEHUB_LFS", "off");
+    expect(await info()).toBeNull();
+    vi.unstubAllEnvs();
+  });
+
   it("exposes registration mode, defaulting to open", async () => {
     const open = await app.inject({ method: "GET", url: "/server/info" });
     expect(open.json().registration).toBe("open");

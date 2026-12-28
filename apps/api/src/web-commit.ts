@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import { bareRepoPathFromKey } from "./git-storage.js";
 import type { CommitAuthor } from "./git-utils.js";
 import { lfsPointerText, parseLfsPointer } from "./lfs/pointers.js";
+import { formatBytes } from "./lfs/settings.js";
 import type { LfsFile, LfsStoreRefusal } from "./lfs/store.js";
 
 const execFile = promisify(execFileCb);
@@ -38,12 +39,41 @@ export type WebCommitInput = {
    * holds their pointers. Without it, every file goes into git as it is.
    */
   storeLfs?: (files: LfsFile[]) => Promise<LfsStoreRefusal | null>;
+  /**
+   * The largest file the commit may put in git itself rather than Git LFS
+   * (#350); a larger one it would commit as it is refuses the commit. Unset or
+   * null: no limit. The pre-receive hook holds pushes to the same number.
+   */
+  maxFileBytesOutsideLfs?: number | null;
 };
 
 export type WebCommitResult =
   | { ok: true; sha: string; parent: string | null; /** The files stored in Git LFS. */ lfs: string[] }
   | { ok: false; reason: "moved" | "exists" | "missing" | "unchanged" | "invalid"; detail?: string }
-  | { ok: false; reason: "lfs"; status: LfsStoreRefusal["status"]; detail: string };
+  | { ok: false; reason: "lfs"; status: LfsStoreRefusal["status"]; detail: string }
+  | { ok: false; reason: "large"; detail: string };
+
+/**
+ * Why a web commit can't put these files in git itself (#350), and how to send
+ * them to Git LFS instead: from the website, a .gitattributes rule, which the
+ * next upload follows (#344).
+ */
+export function largeFilesMessage(files: { path: string; size: number }[], max: number): string {
+  const each = files.map((f) => `'${f.path}' is ${formatBytes(f.size)}`).join(", ");
+  const patterns = [...new Set(files.map((f) => lfsPattern(f.path)))];
+  const rules = patterns.map((p) => `${p} filter=lfs diff=lfs merge=lfs -text`).join("; ");
+  return (
+    `${each}: over this server's ${formatBytes(max)} limit for files outside Git LFS. ` +
+    `To keep ${files.length === 1 ? "it" : "them"} in Git LFS, add ${patterns.length === 1 ? "this line" : "these lines"} to .gitattributes, then upload again: ${rules}`
+  );
+}
+
+/** The .gitattributes pattern for files like this one: its extension, or its own path when it has none. */
+export function lfsPattern(path: string): string {
+  const name = path.slice(path.lastIndexOf("/") + 1);
+  const dot = name.lastIndexOf(".");
+  return dot > 0 ? `*${name.slice(dot)}` : path;
+}
 
 /** The id git gives a blob of these bytes (SHA-1 repositories, as ForgeHub makes). */
 function blobId(content: Buffer): string {
@@ -221,8 +251,13 @@ export async function commitChanges(storageKey: string, input: WebCommitInput): 
         }
       }
     }
-    // Everything else goes into git as it is.
+    // Everything else goes into git as it is, if it isn't too large for that.
     const inLfs = new Set(lfs);
+    const max = input.maxFileBytesOutsideLfs ?? null;
+    if (max !== null) {
+      const large = staged.filter((e) => !inLfs.has(e.path) && pending.get(e.sha)!.length > max);
+      if (large.length > 0) return { ok: false, reason: "large", detail: largeFilesMessage(large.map((e) => ({ path: e.path, size: pending.get(e.sha)!.length })), max) };
+    }
     for (const sha of new Set(staged.filter((e) => !inLfs.has(e.path)).map((e) => e.sha))) {
       const written = await writeBlob(pending.get(sha)!);
       if (written !== sha) throw new Error(`git stored a blob as ${written}, not the ${sha} it was staged as`);
