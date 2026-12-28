@@ -8,6 +8,7 @@ import { heldLfsSize } from "./pointers.js";
 import { formatBytes, lfsEnabled, lfsLimitsFor } from "./settings.js";
 import { overQuota } from "./usage.js";
 import { claimLfsObject } from "./sweep.js";
+import { linkLfsObject } from "./store.js";
 
 /**
  * Bringing a repository's Git LFS objects over from GitHub (#341), after the
@@ -109,15 +110,6 @@ export async function lfsPointersInRepo(storageKey: string): Promise<Array<{ oid
 type Action = { href: string; header?: Record<string, string> };
 type BatchAnswer = { oid: string; size: number; actions?: { download?: Action }; error?: { code: number; message: string } };
 
-/** Records that `repoId` holds the object, as an upload does (routes/lfs.ts). */
-async function link(repoId: string, oid: string, size: number): Promise<void> {
-  const exists = (err: unknown) => {
-    if ((err as { code?: string }).code !== "P2002") throw err;
-  };
-  await prisma.lfsObject.upsert({ where: { oid }, create: { oid, size: BigInt(size) }, update: { orphanedAt: null } }).catch(exists);
-  await prisma.repoLfsObject.upsert({ where: { repoId_oid: { repoId, oid } }, create: { repoId, oid }, update: {} }).catch(exists);
-}
-
 /**
  * Fetch the repository's LFS objects from GitHub. `token` is the one the git
  * fetch used (the person's), or the server's for a public repository; it goes
@@ -188,7 +180,7 @@ export async function importLfsObjects(
       }
       await claimLfsObject(p.oid);
       await writeLfsObject(p.oid, p.size, Readable.from(watched()));
-      await link(repo.id, p.oid, p.size);
+      await linkLfsObject(repo.id, p.oid, p.size);
       outcome.fetched++;
     } catch (err) {
       // GitHub, the network or the bytes failed: a retry may bring it.
