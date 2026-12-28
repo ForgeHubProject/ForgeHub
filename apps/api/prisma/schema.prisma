@@ -233,6 +233,9 @@ model Repo {
   importSource        String?
   importStatus        String?
   importError         String?
+  // A finished import that left something behind (#341): its Git LFS files
+  // over a limit or missing on GitHub. Shown to admins until they dismiss it.
+  importNotice        String?
 
   // Fork lineage (issue #113): the repo this was forked from (null for roots),
   // and the inbound forks that point back at this repo. onDelete: SetNull so

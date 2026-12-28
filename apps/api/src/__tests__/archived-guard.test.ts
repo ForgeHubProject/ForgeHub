@@ -52,6 +52,8 @@ describe("archived repositories", () => {
     const res = await send("POST", "/repos/acme/old/import/issues/retry");
     expect(res.statusCode).not.toBe(403);
     expect((await send("POST", "/repos/acme/old/import/retry")).statusCode).toBe(403);
+    // Nor the note its import left, which changes no content (#341).
+    expect((await send("DELETE", "/repos/acme/old/import/notice")).statusCode).not.toBe(403);
   });
 
   it("let writes through when the repository isn't archived", async () => {

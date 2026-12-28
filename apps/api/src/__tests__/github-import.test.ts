@@ -24,6 +24,11 @@ vi.mock("../git-utils.js", () => ({
 vi.mock("../git-push-shared.js", () => ({
   runPostReceiveEffects: vi.fn(),
 }));
+// The Git LFS step (#341) has its own tests (lfs-import.test.ts); here, only what the import does with its outcome.
+vi.mock("../lfs/import.js", async (orig) => ({
+  ...(await orig<typeof import("../lfs/import.js")>()),
+  importLfsObjects: vi.fn(),
+}));
 
 import { execFile } from "node:child_process";
 import type { FastifyInstance } from "fastify";
@@ -31,6 +36,7 @@ import { prisma } from "../prisma.js";
 import { branchExists, setDefaultBranch } from "../git-utils.js";
 import { runPostReceiveEffects } from "../git-push-shared.js";
 import { encryptSecret } from "../two-factor.js";
+import { importLfsObjects, type LfsImportOutcome } from "../lfs/import.js";
 import {
   failInterruptedImports, fetchGithubOrg, fetchGithubRepo, fetchPullHeads, ImportError, importTokenFor, keepImportToken, MAX_IMPORT_KB,
   MAX_ORG_REPO_PAGES, parseGithubOrg, parseGithubRepo, runGithubImport, type GithubRepo,
@@ -316,10 +322,15 @@ describe("runGithubImport", () => {
     }) as never);
   }
 
+  /** What the Git LFS step found: nothing to bring, unless a test says otherwise. */
+  const lfs = (over: Partial<LfsImportOutcome> = {}): LfsImportOutcome =>
+    ({ objects: 0, fetched: 0, held: 0, missed: [], maxObjectBytes: 2 ** 31, quotaBytes: null, usedBytes: null, ...over });
+
   beforeEach(() => {
     vi.clearAllMocks();
     vi.mocked(prisma.repo.update).mockResolvedValue({} as never);
     vi.mocked(branchExists).mockResolvedValue(true);
+    vi.mocked(importLfsObjects).mockResolvedValue(lfs());
   });
 
   it("fetches only branches and tags, from a URL it builds, with git kept non-interactive", async () => {
@@ -343,10 +354,76 @@ describe("runGithubImport", () => {
     await runGithubImport(app, repo, "user-ada", source);
 
     expect(setDefaultBranch).toHaveBeenCalledWith("ada/hello.git", "master");
-    expect(prisma.repo.update).toHaveBeenCalledWith({ where: { id: "repo-1" }, data: { importStatus: null, importError: null } });
+    expect(prisma.repo.update).toHaveBeenCalledWith({ where: { id: "repo-1" }, data: { importStatus: null, importError: null, importNotice: null } });
     expect(runPostReceiveEffects).toHaveBeenCalledWith(app, repo, "user-ada", "/srv/git/ada/hello.git", new Map());
     // Not archived on GitHub: left as it is.
     expect(prisma.repo.updateMany).not.toHaveBeenCalled();
+  });
+
+  describe("its Git LFS files (#341)", () => {
+    const miss = (path: string, reason: "over-limit" | "not-on-github" | "failed") => ({ oid: "a".repeat(64), size: 10, path, reason });
+
+    it("are brought over after the history and before what a push runs, with the server's token for a public repository", async () => {
+      vi.stubEnv("FORGEHUB_GITHUB_TOKEN", "github_pat_server");
+      git(null);
+      vi.mocked(importLfsObjects).mockImplementationOnce(async () => {
+        expect(runPostReceiveEffects).not.toHaveBeenCalled();
+        return lfs({ objects: 2, fetched: 2 });
+      });
+      await runGithubImport(app, repo, "user-ada", source);
+      expect(importLfsObjects).toHaveBeenCalledWith(repo, source, "github_pat_server", expect.anything());
+      expect(runPostReceiveEffects).toHaveBeenCalled();
+      vi.unstubAllEnvs();
+    });
+
+    it("never with the server's token for a private repository: the person's", async () => {
+      vi.stubEnv("FORGEHUB_GITHUB_TOKEN", "github_pat_server");
+      git(null);
+      await runGithubImport(app, repo, "user-ada", { ...source, private: true }, PERSON);
+      expect(importLfsObjects).toHaveBeenCalledWith(repo, expect.anything(), PERSON, expect.anything());
+      vi.unstubAllEnvs();
+    });
+
+    it("a fetch that failed fails the import, for a retry to bring the rest, and runs nothing else", async () => {
+      git(null);
+      vi.mocked(importLfsObjects).mockResolvedValueOnce(lfs({ objects: 3, fetched: 2, missed: [miss("art/poster.psd", "failed")] }));
+      await runGithubImport(app, repo, "user-ada", source);
+      expect(prisma.repo.update).toHaveBeenCalledWith({
+        where: { id: "repo-1" },
+        data: {
+          importStatus: "failed",
+          importError: "1 of the 3 Git LFS files didn't come over: 1 couldn't be fetched (art/poster.psd). Retry to fetch the rest.",
+        },
+      });
+      expect(runPostReceiveEffects).not.toHaveBeenCalled();
+      expect(prisma.githubImportToken.deleteMany).toHaveBeenCalledWith({ where: { repoId: "repo-1" } });
+    });
+
+    it("files a retry can't bring are a note on a finished import", async () => {
+      git(null);
+      vi.mocked(importLfsObjects).mockResolvedValueOnce(lfs({ objects: 3, fetched: 1, missed: [miss("big.blend", "over-limit"), miss("old.psd", "not-on-github")] }));
+      await runGithubImport(app, repo, "user-ada", source);
+      expect(prisma.repo.update).toHaveBeenCalledWith({
+        where: { id: "repo-1" },
+        data: {
+          importStatus: null,
+          importError: null,
+          importNotice: "2 of the 3 Git LFS files didn't come over: 1 is over this server's limit of 2 GiB per file (big.blend); 1 isn't on GitHub either (old.psd).",
+        },
+      });
+      expect(runPostReceiveEffects).toHaveBeenCalled();
+    });
+
+    it("a step that breaks fails the import with a plain message", async () => {
+      git(null);
+      vi.mocked(importLfsObjects).mockRejectedValueOnce(new Error("git rev-list exited with 128 in /srv/git/ada/hello.git"));
+      await runGithubImport(app, repo, "user-ada", source);
+      expect(prisma.repo.update).toHaveBeenCalledWith({
+        where: { id: "repo-1" },
+        data: { importStatus: "failed", importError: "Could not bring the Git LFS files of github.com/octocat/Hello-World over. Retry to try again." },
+      });
+      expect(runPostReceiveEffects).not.toHaveBeenCalled();
+    });
   });
 
   it("archives a repository GitHub has archived, once its history is in and its push effects ran", async () => {
@@ -448,7 +525,7 @@ describe("runGithubImport", () => {
     vi.mocked(branchExists).mockResolvedValue(false);
     await runGithubImport(app, repo, "user-ada", source);
     expect(setDefaultBranch).not.toHaveBeenCalled();
-    expect(prisma.repo.update).toHaveBeenCalledWith(expect.objectContaining({ data: { importStatus: null, importError: null } }));
+    expect(prisma.repo.update).toHaveBeenCalledWith(expect.objectContaining({ data: { importStatus: null, importError: null, importNotice: null } }));
   });
 
   it("on a failed fetch: records a plain message, not git's, and runs nothing else", async () => {

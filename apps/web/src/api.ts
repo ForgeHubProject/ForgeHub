@@ -539,6 +539,11 @@ export async function retryImport(
   return req(`/repos/${handle}/${repoName}/import/retry`, { method: "POST", token, body: JSON.stringify({ githubToken: githubToken || undefined }) });
 }
 
+/** Dismiss the note a finished GitHub import left (#341). */
+export async function dismissImportNotice(token: string, handle: string, repoName: string): Promise<void> {
+  await req(`/repos/${handle}/${repoName}/import/notice`, { method: "DELETE", token });
+}
+
 /** A repository's Insights (#256): weekly commits, code frequency, contributors. */
 export async function getRepoInsights(token: string | null, handle: string, repoName: string, ref?: string): Promise<RepoInsights> {
   return req(`/repos/${handle}/${repoName}/insights${ref ? `?ref=${encodeURIComponent(ref)}` : ""}`, { token: token ?? undefined });

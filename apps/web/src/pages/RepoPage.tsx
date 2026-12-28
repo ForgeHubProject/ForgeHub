@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { refFromSplat } from "./repo/refs";
 import { Link, useNavigate, useParams, useLocation } from "react-router-dom";
-import { ApiError, createBranch, deleteRepo, forkRepo, getRepo, getRepoSocial, listBranches, listIssues, listProjects, listPulls, retryImport, setWatchLevel, starRepo, syncFork, unstarRepo } from "../api";
+import { ApiError, createBranch, deleteRepo, dismissImportNotice, forkRepo, getRepo, getRepoSocial, listBranches, listIssues, listProjects, listPulls, retryImport, setWatchLevel, starRepo, syncFork, unstarRepo } from "../api";
 import { Header } from "../components/Header";
 import { Footer } from "../components/Footer";
 import { NotFoundPage } from "./NotFoundPage";
@@ -280,6 +280,15 @@ export function RepoPage({ token, user, onLogout }: Props) {
       toast(e instanceof Error ? e.message : "Could not retry the import", { tone: "danger" });
     } finally {
       setRetrying(false);
+    }
+  }
+
+  async function handleDismissNotice() {
+    try {
+      await dismissImportNotice(token, h, r);
+      setRepo((cur) => cur && { ...cur, importNotice: null });
+    } catch (e) {
+      toast(e instanceof Error ? e.message : "Could not dismiss the note", { tone: "danger" });
     }
   }
 
@@ -657,6 +666,21 @@ export function RepoPage({ token, user, onLogout }: Props) {
             <Spinner size={14} />
             Waiting to import from github.com/{repo.importSource}: imports run one at a time, and others are ahead of it.
             This page updates when it's done.
+          </div>
+        </div>
+      )}
+      {!repo.importStatus && repo.importNotice && canAdmin && (
+        <div className={`w-full ${column} mx-auto pt-4`}>
+          <div role="status" data-testid="import-notice" className="flex items-start gap-2 rounded-md border border-fh-warning-emphasis/40 bg-fh-warning-muted px-4 py-3 text-fh-sm text-fh-fg">
+            <span aria-hidden className="font-bold text-fh-warning-fg">!</span>
+            <div className="min-w-0 flex-1">
+              <p className="font-semibold">Imported from github.com/{repo.importSource}, with something left behind</p>
+              <p className="mt-0.5 text-fh-fg-muted">
+                {repo.importNotice} Their pages say so; whoever has them can upload them with{" "}
+                <code className="rounded bg-fh-surface-muted px-1 py-0.5 font-mono text-fh-xs text-fh-fg">git lfs push --all origin</code>.
+              </p>
+            </div>
+            <Button variant="default" size="sm" onClick={() => void handleDismissNotice()}>Dismiss</Button>
           </div>
         </div>
       )}

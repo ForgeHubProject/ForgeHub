@@ -10,7 +10,7 @@ vi.mock("../prisma.js", () => {
     user: { findUnique: vi.fn() },
     organization: { findUnique: vi.fn() },
     orgMembership: { findUnique: vi.fn() },
-    repo: { findUnique: vi.fn(), findFirst: vi.fn(), create: vi.fn(), count: vi.fn(), updateMany: vi.fn(), delete: vi.fn() },
+    repo: { findUnique: vi.fn(), findFirst: vi.fn(), create: vi.fn(), count: vi.fn(), update: vi.fn(), updateMany: vi.fn(), delete: vi.fn() },
     repoRedirect: { findUnique: vi.fn().mockResolvedValue(null) },
     watch: { upsert: vi.fn() },
     githubIssueImport: { findUnique: vi.fn(), updateMany: vi.fn() },
@@ -343,6 +343,39 @@ describe("GitHub import routes", () => {
     });
   });
 
+  describe("DELETE /repos/:handle/:name/import/notice (#341)", () => {
+    const noted = {
+      id: "repo-1", name: "hello-world", visibility: "PUBLIC", storageKey: "ada/hello-world.git", ownerId: ADA,
+      orgId: null, org: null, collaborators: [], teamAccess: [], archivedAt: null,
+      importSource: "octocat/Hello-World", importStatus: null, importError: null,
+      importNotice: "1 of the 4 Git LFS files didn't come over: 1 isn't on GitHub either (art/old.psd).",
+      createdAt: new Date(), updatedAt: new Date(),
+    };
+    const dismiss = (token: string | null = ada) =>
+      app.inject({ method: "DELETE", url: "/repos/ada/hello-world/import/notice", headers: token ? { authorization: token } : {} });
+
+    beforeEach(() => {
+      vi.mocked(prisma.repo.findFirst).mockResolvedValue(noted as never);
+      vi.mocked(prisma.repo.update).mockResolvedValue({} as never);
+    });
+
+    it("is for the repository's admins only", async () => {
+      expect((await dismiss(null)).statusCode).toBe(401);
+      expect((await dismiss(bob)).statusCode).toBe(403);
+      expect(prisma.repo.update).not.toHaveBeenCalled();
+    });
+
+    it("clears the note", async () => {
+      expect((await dismiss()).statusCode).toBe(204);
+      expect(prisma.repo.update).toHaveBeenCalledWith({ where: { id: "repo-1" }, data: { importNotice: null } });
+    });
+
+    it("is part of the repository as the page reads it", async () => {
+      const res = await app.inject({ method: "GET", url: "/repos/ada/hello-world", headers: { authorization: ada } });
+      expect(res.json().importNotice).toBe(noted.importNotice);
+    });
+  });
+
   describe("POST /repos/:handle/:name/import/retry", () => {
     const failed = {
       id: "repo-1", name: "hello-world", visibility: "PUBLIC", storageKey: "ada/hello-world.git", ownerId: ADA,
@@ -392,7 +425,7 @@ describe("GitHub import routes", () => {
       expect(res.statusCode).toBe(202);
       expect(prisma.repo.updateMany).toHaveBeenCalledWith({
         where: { id: "repo-1", importStatus: "failed" },
-        data: { importStatus: "importing", importError: null },
+        data: { importStatus: "importing", importError: null, importNotice: null },
       });
       const [, repo, actor, source] = vi.mocked(runGithubImport).mock.calls[0]!;
       expect([repo, actor]).toEqual([{ id: "repo-1", storageKey: "ada/hello-world.git" }, ADA]);
@@ -407,7 +440,7 @@ describe("GitHub import routes", () => {
       expect(res.json()).toEqual({ importStatus: "queued" });
       expect(prisma.repo.updateMany).toHaveBeenCalledWith({
         where: { id: "repo-1", importStatus: "failed" },
-        data: { importStatus: "queued", importError: null },
+        data: { importStatus: "queued", importError: null, importNotice: null },
       });
       expect(fetchMock).not.toHaveBeenCalled();
       expect(runGithubImport).not.toHaveBeenCalled();
