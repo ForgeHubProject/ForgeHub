@@ -10,7 +10,7 @@ import {
   officialHandlerId,
   officialWasmConvert,
 } from "../fhr/official-handlers.js";
-import { handlerMaxBytes } from "../fhr/limits.js";
+import { handlerMaxBytesFor } from "../fhr/limits.js";
 
 // Transcoding a 3D file to another format (FHR SPEC §7 `import` / `export`):
 //
@@ -101,16 +101,6 @@ export async function convertRoutes(app: FastifyInstance) {
         case "error":
           return reply.status(500).send({ error: "Failed to read file content at this commit" });
       }
-      // The handlers take whole buffers (FHR #74): refuse before reading the blob.
-      if (stat.size > handlerMaxBytes()) {
-        return reply.status(413).send({
-          error: "File too large to convert",
-          path: filePath,
-          size: stat.size,
-          limit: handlerMaxBytes(),
-        });
-      }
-
       let fromId: string | null;
       let toId: string | null;
       let fromBuild: string;
@@ -123,6 +113,12 @@ export async function convertRoutes(app: FastifyInstance) {
       } catch {
         return reply.status(503).send({ error: "Official FHR handler unavailable" });
       }
+      // The handlers take whole buffers (FHR #74): refuse before reading the
+      // blob, by what the source format's handler takes.
+      const limit = await handlerMaxBytesFor(fromId);
+      if (stat.size > limit) {
+        return reply.status(413).send({ error: "File too large to convert", path: filePath, size: stat.size, limit });
+      }
 
       const etag = `"${stat.oid}.${fromId}.${fromBuild}.${toId}.${toBuild}.${target}"`;
       // Revalidate rather than `immutable`: the handler builds are not in the URL.
@@ -133,7 +129,7 @@ export async function convertRoutes(app: FastifyInstance) {
 
       let hit = conversionCache.get(etag);
       if (!hit) {
-        const read = await readStatBytes(files, stat);
+        const read = await readStatBytes(files, stat, limit);
         if (read.kind !== "ok") {
           return reply.status(500).send({ error: "Failed to read file content at this commit" });
         }

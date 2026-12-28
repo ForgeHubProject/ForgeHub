@@ -7,7 +7,7 @@ import {
   type WasmConflict,
   type WasmHandler,
 } from "./wasm-runtime.js";
-import { formatSize, handlerMaxBytes } from "./limits.js";
+import { fileMaxBytes, formatSize, handlerMaxBytesFor } from "./limits.js";
 import { handlerBuild, officialFormats } from "./manifest.js";
 import { fetchModule, wasmModuleUrl } from "./wasm-assets.js";
 
@@ -19,9 +19,9 @@ import { fetchModule, wasmModuleUrl } from "./wasm-assets.js";
 // points at would be executing untrusted code on the server on behalf of every
 // viewer — so ForgeHub is "forge as a client," pinned to the official registry.
 
-// How large a file a handler is given is limits.ts's handlerMaxBytes(): the
-// same number the routes read blobs up to, so a file over it is refused once,
-// with its size, and never read only to be turned away here.
+// How large a file a handler is given is limits.ts's handlerMaxBytesFor(): the
+// same number the routes read blobs up to (fileMaxBytes), so a file over it is
+// refused once, with its size, and never read only to be turned away here.
 
 /** The official handler id for an extension, or null. Manifest-driven. */
 export async function officialHandlerId(ext: string): Promise<string | null> {
@@ -139,7 +139,7 @@ export type OfficialDiffOutcome =
   | ({ kind: "ok" } & OfficialDiffResult)
   /** No official handler can run it: not opted in, not official, the build unreachable, or it refused the input. */
   | { kind: "unavailable" }
-  /** A side is over handlerMaxBytes(). */
+  /** A side is over its handler's limit (handlerMaxBytesFor). */
   | { kind: "too-large"; size: number; limit: number }
   /** The handler ran past its timeout. */
   | { kind: "timed-out"; timeoutMs: number }
@@ -158,7 +158,7 @@ export async function officialWasmDiffOutcome(
   head: Buffer,
   deps: OfficialHandlerDeps = defaultDeps,
 ): Promise<OfficialDiffOutcome> {
-  const limit = handlerMaxBytes();
+  const limit = await fileMaxBytes(filePath);
   const size = Math.max(base.length, head.length);
   if (size > limit) return { kind: "too-large", size, limit };
   const official = await officialHandlerFor(filePath, activeExts, deps);
@@ -231,7 +231,7 @@ export async function officialWasmMerge(
   theirs: Buffer,
   deps: OfficialHandlerDeps = defaultDeps,
 ): Promise<OfficialMergeResult> {
-  const limit = handlerMaxBytes();
+  const limit = await fileMaxBytes(filePath);
   if ([base, ours, theirs].some((b) => b.length > limit)) {
     return { kind: "unavailable", reason: `a side is over the ${formatSize(limit)} handler limit` };
   }
@@ -286,7 +286,8 @@ export async function officialWasmPreview(
 ): Promise<OfficialPreviewResult> {
   const official = await officialHandlerFor(filePath, null, deps);
   if (!official?.handler.previewType || !official.handler.preview) return { kind: "none" };
-  if (blob.length > handlerMaxBytes()) return { kind: "too-large", limit: handlerMaxBytes() };
+  const limit = await handlerMaxBytesFor(official.handlerId);
+  if (blob.length > limit) return { kind: "too-large", limit };
   try {
     const { bytes, mediaType } = await official.handler.preview(blob);
     return { kind: "ok", bytes, mediaType, handlerId: official.handlerId };
@@ -336,7 +337,8 @@ export async function officialWasmConvert(
   }
   const dst = await officialHandlerFor(`file${to}`, null, deps);
   if (!dst?.handler.canExport || !dst.handler.export) return { kind: "no-target", ext: to };
-  if (blob.length > handlerMaxBytes()) return { kind: "too-large", limit: handlerMaxBytes() };
+  const srcLimit = await handlerMaxBytesFor(src.handlerId);
+  if (blob.length > srcLimit) return { kind: "too-large", limit: srcLimit };
 
   let glb: Uint8Array;
   try {
@@ -345,8 +347,9 @@ export async function officialWasmConvert(
     return { kind: "failed", stage: "import", message: e instanceof Error ? e.message : String(e) };
   }
   // The intermediate GLB can be larger than the source (STL welds, OBJ indexes),
-  // so the target is held to the same cap rather than trusted.
-  if (glb.length > handlerMaxBytes()) return { kind: "too-large", limit: handlerMaxBytes() };
+  // so the target's handler holds it to its own limit rather than trusting it.
+  const dstLimit = await handlerMaxBytesFor(dst.handlerId);
+  if (glb.length > dstLimit) return { kind: "too-large", limit: dstLimit };
   try {
     const bytes = await dst.handler.export(Buffer.from(glb), to);
     return { kind: "ok", bytes, from: src.handlerId, to: dst.handlerId };

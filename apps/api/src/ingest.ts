@@ -4,7 +4,7 @@ import { extname } from "node:path";
 import { promisify } from "node:util";
 import { loadListedFormats } from "./forge-formats.js";
 import { officialHandlerId } from "./fhr/official-handlers.js";
-import { handlerMaxBytes } from "./fhr/limits.js";
+import { fileMaxBytes } from "./fhr/limits.js";
 import { ingestSceneSnapshot } from "./fhr-entities.js";
 import { gitDirArgs, lfsObjectPath } from "./git-storage.js";
 import { heldLfsSize, parseLfsPointer } from "./lfs/pointers.js";
@@ -63,7 +63,6 @@ export async function ingestCommitRange(
     return official.get(ext)!;
   };
 
-  const limit = handlerMaxBytes();
   for (const commit of commits) {
     const { stdout: changedOut } = await execFile(
       "git",
@@ -80,6 +79,8 @@ export async function ingestCommitRange(
     for (const file of paths) {
       const ext = extname(file).toLowerCase();
       if (!activeExts.has(ext) || !(await isOfficial(ext))) continue;
+      // What this file's handler takes (FHR#74); over it, the file is skipped unread.
+      const limit = await fileMaxBytes(file);
       try {
         const { stdout: size } = await execFile(
           "git",

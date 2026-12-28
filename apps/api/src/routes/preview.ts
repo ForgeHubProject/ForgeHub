@@ -9,7 +9,7 @@ import {
   officialPreviewType,
   officialWasmPreview,
 } from "../fhr/official-handlers.js";
-import { handlerMaxBytes } from "../fhr/limits.js";
+import { handlerMaxBytesFor } from "../fhr/limits.js";
 
 // A handler's preview of one file at a commit (FHR SPEC §7 `preview`): what a
 // renderer draws for a format the browser cannot draw from its own bytes. The
@@ -72,13 +72,9 @@ export async function previewRoutes(app: FastifyInstance) {
       }
       // The handler takes whole buffers (FHR #74), so this route is capped where
       // every wasm call is. 413 names the real reason and the real size.
-      if (stat.size > handlerMaxBytes()) {
-        return reply.status(413).send({
-          error: "File too large to preview",
-          path: filePath,
-          size: stat.size,
-          limit: handlerMaxBytes(),
-        });
+      const limit = await handlerMaxBytesFor(handlerId);
+      if (stat.size > limit) {
+        return reply.status(413).send({ error: "File too large to preview", path: filePath, size: stat.size, limit });
       }
 
       const build = (await handlerBuild(handlerId).catch(() => null)) ?? "unpinned";
@@ -91,7 +87,7 @@ export async function previewRoutes(app: FastifyInstance) {
 
       let hit = previewCache.get(etag);
       if (!hit) {
-        const read = await readStatBytes(files, stat);
+        const read = await readStatBytes(files, stat, limit);
         if (read.kind !== "ok") {
           return reply.status(500).send({ error: "Failed to read file content at this commit" });
         }

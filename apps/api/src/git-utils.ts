@@ -7,7 +7,7 @@ import { bareRepoPathFromKey } from "./git-storage.js";
 import { formatsInEffect, loadActiveFormats, readFormatsFile } from "./forge-formats.js";
 import { loadHandlerPins } from "./forge-handlers.js";
 import { officialMergingExtensions, officialWasmMerge } from "./fhr/official-handlers.js";
-import { handlerMaxBytes } from "./fhr/limits.js";
+import { fileMaxBytes } from "./fhr/limits.js";
 
 const execFile = promisify(execFileCb);
 const MAX = 10 * 1024 * 1024;
@@ -208,13 +208,13 @@ export async function blobSizeAtCommit(storageKey: string, commitIsh: string, fi
   return m ? Number(m[1]) : null;
 }
 
-function readStageBuffer(dir: string, stage: 1 | 2 | 3, file: string): Promise<Buffer | null> {
+function readStageBuffer(dir: string, stage: 1 | 2 | 3, file: string, maxBytes: number): Promise<Buffer | null> {
   return new Promise((resolve) => {
     execFileCb(
       "git",
       ["show", `:${stage}:${file}`],
       // A side over the handler limit reads as absent, and the file stays conflicted.
-      { cwd: dir, maxBuffer: handlerMaxBytes(), encoding: "buffer" },
+      { cwd: dir, maxBuffer: maxBytes, encoding: "buffer" },
       (err, stdout) => {
         resolve(err ? null : (stdout as unknown as Buffer));
       },
@@ -292,10 +292,12 @@ async function trySemanticResolve(tmpDir: string, activeExts: Set<string>): Prom
   if (conflicted.length === 0) return true;
 
   for (const file of conflicted) {
+    // Read up to what the file's handler takes (FHR#74).
+    const limit = await fileMaxBytes(file);
     const [base, ours, theirs] = await Promise.all([
-      readStageBuffer(tmpDir, 1, file),
-      readStageBuffer(tmpDir, 2, file),
-      readStageBuffer(tmpDir, 3, file),
+      readStageBuffer(tmpDir, 1, file, limit),
+      readStageBuffer(tmpDir, 2, file, limit),
+      readStageBuffer(tmpDir, 3, file, limit),
     ]);
     // Added on one side and deleted on the other: nothing to merge.
     if (!ours || !theirs) return false;
@@ -1627,7 +1629,7 @@ export async function readBlobAsBuffer(
   // The semantic engine takes whole buffers, so this read is capped by the
   // handler limit (fhr/limits.ts). It is not a ceiling on what ForgeHub serves:
   // /rawblob streams any size. Do not reintroduce one there.
-  const limit = handlerMaxBytes();
+  const limit = await fileMaxBytes(filePath);
   if (stat.size > limit) return { kind: "too-large", size: stat.size };
 
   const buf = await readBlobByOid(storageKey, stat.oid, limit);

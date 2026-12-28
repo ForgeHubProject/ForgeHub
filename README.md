@@ -116,9 +116,11 @@ What bounds the route instead is the layer that can see what it is limiting: the
 
 FHR handlers take whole files, so the server limits how large a file it hands one for a semantic diff, merge, preview or conversion. Viewing and downloading are not limited. A file over the limit, or one whose diff runs past the timeout, gets a `413` saying which, and the file view offers to compute the diff in the reader's browser (up to 100 MiB per revision) or with `forge diff --web` (no limit).
 
+Each handler has its own limit, because handlers differ far more than files do: an image diff takes about 0.01 s per MiB, a JSON diff about 0.8 s. FHR's manifest says what each handler takes at the 32 MiB default under `[limits]` (128 MiB for images and WAV, 1 MiB for TOML and SVG, measured in `scripts/handler-limits/`), and `FORGEHUB_HANDLER_MAX_BYTES` scales them all alike. A handler the manifest gives no figure gets the setting itself. The browser tier scales the same way, up to its 100 MiB. `/filediff-meta` reports both for a file, as `serverMaxBytes` and `browserMaxBytes`.
+
 | Env | Effect |
 |-----|--------|
-| `FORGEHUB_HANDLER_MAX_BYTES` | Largest file, per side, the server hands an FHR handler. Default 32 MiB (33554432): measured on glTF, a worst-case diff at that size takes ~1.5 s and ~300 MB of handler memory, and a merge ~3.5 s. A value that isn't a whole number above 0 is logged and ignored. |
+| `FORGEHUB_HANDLER_MAX_BYTES` | Largest file, per side, the server hands an FHR handler the manifest gives no figure, and the scale for those it does: at 16 MiB every handler gets half its manifest figure. Default 32 MiB (33554432): measured on glTF, a worst-case diff at that size takes ~1.5 s and ~300 MB of handler memory, and a merge ~3.5 s. A value that isn't a whole number above 0 is logged and ignored. |
 | `FHR_WASM_TIMEOUT_MS` | How long one handler call may run before its worker is stopped. Default 5000. Raise it along with the limit; at 64 MiB a merge takes ~7 s. |
 
 ### Branches and tags

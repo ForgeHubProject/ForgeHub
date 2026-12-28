@@ -6,6 +6,7 @@ import { fileSize } from "../lfs/files.js";
 import { officialHandlerId } from "../fhr/official-handlers.js";
 import { handlerBuild } from "../fhr/manifest.js";
 import { wasmModuleUrl } from "../fhr/wasm-assets.js";
+import { browserMaxBytesFor, handlerMaxBytesFor } from "../fhr/limits.js";
 
 // Compute-tier metadata for one file at a commit, WITHOUT computing the diff
 // (issue #66 P4). This is everything the web app needs to decide which tier to
@@ -104,12 +105,14 @@ export async function fileDiffMetaRoutes(app: FastifyInstance) {
         return reply.status(404).send({ error: "File not found at this commit" });
       }
 
-      const [pins, wasmUrl, officialBuild] = await Promise.all([
+      const [pins, wasmUrl, officialBuild, serverMaxBytes, browserMaxBytes] = await Promise.all([
         handlerPinsAtCommit(storageKey, sha),
         // Manifest lookups can't reject here: officialHandlerId above already
         // proved a manifest is cached.
         wasmModuleUrl(handlerId),
         handlerBuild(handlerId),
+        handlerMaxBytesFor(handlerId),
+        browserMaxBytesFor(handlerId),
       ]);
 
       return {
@@ -123,6 +126,9 @@ export async function fileDiffMetaRoutes(app: FastifyInstance) {
         // proxy, so all it needs to know is whether a build exists — in the
         // manifest, or a self-hosting override serving one (wasm-assets.ts).
         wasmAvailable: wasmUrl !== null,
+        // The largest file, per side, each tier takes for this handler (FHR#74).
+        serverMaxBytes,
+        browserMaxBytes,
         officialBuild,
         // null when the repo pins nothing for this handler (no lockfile, or an
         // explicit unpinned `null` entry — indistinguishable on purpose: both
