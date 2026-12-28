@@ -1,8 +1,8 @@
 import { Readable } from "node:stream";
 import { prisma } from "../prisma.js";
 import { lfsObjectSize, writeLfsObject } from "../git-storage.js";
-import { formatBytes, lfsLimitsFor } from "./settings.js";
-import { overQuota, type LfsOwner } from "./usage.js";
+import { formatBytes, lfsLimitsFor, type LfsLimits } from "./settings.js";
+import { overLfsCaps, type LfsOwner } from "./usage.js";
 import { claimLfsObject } from "./sweep.js";
 
 /**
@@ -25,20 +25,30 @@ export async function linkLfsObject(repoId: string, oid: string, size: number): 
     .catch(exists);
 }
 
-/** What storing these would take the owner over their cap, as each object's refusal. */
-export async function lfsQuotaRefusals(
-  owner: LfsOwner,
-  quotaBytes: number | null,
+/**
+ * What storing these in `repo` would take over a cap, as each object's
+ * refusal: the repository's own cap, or its owner's across their repositories.
+ */
+export async function lfsCapRefusals(
+  repo: LfsOwner & { id: string },
+  limits: Pick<LfsLimits, "repoQuotaBytes" | "quotaBytes">,
   wanted: { oid: string; size: number }[],
 ): Promise<Map<string, string>> {
   const refusals = new Map<string, string>();
-  if (quotaBytes === null || wanted.length === 0) return refusals;
-  const { used, over } = await overQuota(owner, quotaBytes, wanted);
-  for (const oid of over) {
+  if (wanted.length === 0) return refusals;
+  const { repoUsed, ownerUsed, over } = await overLfsCaps(
+    repo,
+    { repoQuotaBytes: limits.repoQuotaBytes, ownerQuotaBytes: limits.quotaBytes },
+    wanted,
+  );
+  for (const [oid, cap] of over) {
     refusals.set(
       oid,
-      `This would take the repository owner's Git LFS storage over its limit of ${formatBytes(quotaBytes)} ` +
-        `(${formatBytes(used)} used).`,
+      cap === "repo"
+        ? `This would take the repository's Git LFS storage over its limit of ${formatBytes(limits.repoQuotaBytes)} ` +
+            `(${formatBytes(repoUsed)} used).`
+        : `This would take the repository owner's Git LFS storage over its limit of ${formatBytes(limits.quotaBytes!)} ` +
+            `(${formatBytes(ownerUsed)} used).`,
     );
   }
   return refusals;
@@ -47,19 +57,20 @@ export async function lfsQuotaRefusals(
 /** A file to keep in Git LFS: its path (for messages), bytes, and their SHA-256. */
 export type LfsFile = { path: string; oid: string; content: Buffer };
 
-/** Why the files weren't stored: over the per-file limit (413) or the owner's cap (507). */
+/** Why the files weren't stored: over the per-file limit (413), or the repository's or owner's cap (507). */
 export type LfsStoreRefusal = { status: 413 | 507; detail: string };
 
 /**
  * Store `files` as LFS objects of `repo` and link them to it, under the limits
- * a push gets: the server's per-file limit and the owner's cap. Stores nothing
- * when any file is refused.
+ * a push gets: the server's per-file limit, the repository's cap and the
+ * owner's. Stores nothing when any file is refused.
  */
 export async function storeLfsFiles(
   repo: LfsOwner & { id: string },
   files: LfsFile[],
 ): Promise<LfsStoreRefusal | null> {
-  const { maxObjectBytes, quotaBytes } = lfsLimitsFor(repo);
+  const limits = lfsLimitsFor(repo);
+  const { maxObjectBytes } = limits;
   for (const f of files) {
     if (f.content.length > maxObjectBytes) {
       return {
@@ -68,9 +79,9 @@ export async function storeLfsFiles(
       };
     }
   }
-  const refusals = await lfsQuotaRefusals(
+  const refusals = await lfsCapRefusals(
     repo,
-    quotaBytes,
+    limits,
     files.map((f) => ({ oid: f.oid, size: f.content.length })),
   );
   const refused = files.find((f) => refusals.has(f.oid));

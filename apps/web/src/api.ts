@@ -3047,10 +3047,11 @@ export async function claimGithubWork(token: string): Promise<{ claimed: number 
   return req("/user/github/claim", { method: "POST", token });
 }
 
-/** What a repository keeps in Git LFS, and its owner against their cap (#305): its settings page. */
+/** What a repository keeps in Git LFS against its cap (#349), and its owner against theirs (#305): its settings page. */
 export type RepoLfsStorage = {
   enabled: boolean;
-  repo: { objects: number; bytes: number; inheritedObjects: number; inheritedBytes: number };
+  /** `quotaBytes`: the repository's own cap; an older server doesn't send it. */
+  repo: { objects: number; bytes: number; inheritedObjects: number; inheritedBytes: number; quotaBytes?: number };
   owner: { bytes: number; quotaBytes: number | null };
   maxObjectBytes: number;
 };

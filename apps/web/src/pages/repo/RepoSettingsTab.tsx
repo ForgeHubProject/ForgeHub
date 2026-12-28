@@ -2471,8 +2471,8 @@ function LfsSection({ token, handle, repoName, isOwner }: { token: string; handl
 /** The storage numbers themselves, once loaded. */
 export function LfsStorageView({ storage, handle }: { storage: RepoLfsStorage; handle: string }) {
   const { repo, owner } = storage;
-  const quotaBytes = owner.quotaBytes;
-  const pct = quotaBytes ? Math.min(100, (owner.bytes / quotaBytes) * 100) : 0;
+  // What counts toward the repository's cap: what it stores, less what a fork inherited (#349).
+  const repoUsed = repo.bytes - repo.inheritedBytes;
   return (
     <>
       {!storage.enabled && <div className="mb-4">{notice("Git LFS is turned off on this server: pushes of LFS files are refused.")}</div>}
@@ -2485,38 +2485,37 @@ export function LfsStorageView({ storage, handle }: { storage: RepoLfsStorage; h
             {repo.inheritedObjects > 0 && (
               <p className="text-fh-sm mt-1">
                 {plural(repo.inheritedObjects, "file", "files")} ({formatBytes(repo.inheritedBytes)}) came with the fork: they're
-                shared with the repository this one was forked from, and don't count toward the storage below.
+                shared with the repository this one was forked from, and don't count toward this repository's limit or the storage
+                below.
               </p>
+            )}
+            {repo.quotaBytes !== undefined && (
+              <div className="mt-2">
+                <p>
+                  <span className="text-fh-fg">{formatBytes(repoUsed)}</span> of {formatLimit(repo.quotaBytes)} used by this repository
+                </p>
+                <UsageBar used={repoUsed} cap={repo.quotaBytes} label="This repository's Git LFS storage used" />
+                {repoUsed >= repo.quotaBytes && (
+                  <p className="text-fh-sm text-fh-danger-fg mt-2">Full: pushes that add LFS files to this repository are refused until some are removed.</p>
+                )}
+              </div>
             )}
           </InfoRow>
           <InfoRow label="Storage used">
-            {quotaBytes === null ? (
+            {owner.quotaBytes === null ? (
               <span>
                 <span className="text-fh-fg">{formatBytes(owner.bytes)}</span> across {handle}'s repositories. This server sets no limit.
               </span>
             ) : (
               <div>
                 <p>
-                  <span className="text-fh-fg">{formatBytes(owner.bytes)}</span> of {formatLimit(quotaBytes)} used across {handle}'s
+                  <span className="text-fh-fg">{formatBytes(owner.bytes)}</span> of {formatLimit(owner.quotaBytes)} used across {handle}'s
                   repositories
                 </p>
-                <div
-                  className="mt-2 h-2 max-w-sm rounded-full bg-fh-surface-muted overflow-hidden"
-                  role="progressbar"
-                  aria-label="Git LFS storage used"
-                  aria-valuenow={Math.round(pct)}
-                  aria-valuemin={0}
-                  aria-valuemax={100}
-                >
-                  <div
-                    className={cx(
-                      "h-full rounded-full",
-                      pct >= 100 ? "bg-fh-danger-emphasis" : pct >= 80 ? "bg-fh-warning-emphasis" : "bg-fh-accent-emphasis",
-                    )}
-                    style={{ width: `${pct}%` }}
-                  />
-                </div>
-                {pct >= 100 && <p className="text-fh-sm text-fh-danger-fg mt-2">Full: pushes that add LFS files are refused until some are removed.</p>}
+                <UsageBar used={owner.bytes} cap={owner.quotaBytes} label="Git LFS storage used" />
+                {owner.bytes >= owner.quotaBytes && (
+                  <p className="text-fh-sm text-fh-danger-fg mt-2">Full: pushes that add LFS files are refused until some are removed.</p>
+                )}
               </div>
             )}
           </InfoRow>
@@ -2529,6 +2528,29 @@ export function LfsStorageView({ storage, handle }: { storage: RepoLfsStorage; h
         then commit and push as usual. A file no repository uses any more is deleted a day later.
       </p>
     </>
+  );
+}
+
+/** How full a storage cap is: blue, amber from 80%, red when full. */
+function UsageBar({ used, cap, label }: { used: number; cap: number; label: string }) {
+  const pct = Math.min(100, (used / cap) * 100);
+  return (
+    <div
+      className="mt-2 h-2 max-w-sm rounded-full bg-fh-surface-muted overflow-hidden"
+      role="progressbar"
+      aria-label={label}
+      aria-valuenow={Math.round(pct)}
+      aria-valuemin={0}
+      aria-valuemax={100}
+    >
+      <div
+        className={cx(
+          "h-full rounded-full",
+          pct >= 100 ? "bg-fh-danger-emphasis" : pct >= 80 ? "bg-fh-warning-emphasis" : "bg-fh-accent-emphasis",
+        )}
+        style={{ width: `${pct}%` }}
+      />
+    </div>
   );
 }
 

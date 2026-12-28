@@ -16,6 +16,8 @@ const H = vi.hoisted(() => ({
   sizes: new Map<string, bigint>(),
   /** What the owner stores, for the cap. */
   ownerBytes: 0,
+  /** What the repository stores, for its own cap (#349). */
+  repoBytes: 0,
 }));
 
 vi.mock("../prisma.js", () => ({
@@ -30,6 +32,9 @@ vi.mock("../prisma.js", () => ({
         H.links.set(`${create.repoId}:${create.oid}`, H.sizes.get(create.oid) ?? 0n);
         return {};
       }),
+      findMany: vi.fn(async ({ where }: any) =>
+        (where.oid.in as string[]).filter((oid) => H.links.has(`${where.repoId}:${oid}`)).map((oid) => ({ oid })),
+      ),
     },
     lfsObject: {
       upsert: vi.fn(async ({ create }: any) => {
@@ -37,7 +42,10 @@ vi.mock("../prisma.js", () => ({
         return {};
       }),
       updateMany: vi.fn(async () => ({ count: 0 })),
-      aggregate: vi.fn(async () => ({ _sum: { size: BigInt(H.ownerBytes) } })),
+      // The repository's storage when asked about one repository, else the owner's.
+      aggregate: vi.fn(async ({ where }: any) => ({
+        _sum: { size: BigInt(where?.repos?.some?.repoId ? H.repoBytes : H.ownerBytes) },
+      })),
       findMany: vi.fn(async () => []),
     },
   },
@@ -129,12 +137,14 @@ afterAll(async () => {
 beforeEach(() => {
   H.links.clear();
   H.ownerBytes = 0;
+  H.repoBytes = 0;
   asked = { batch: [], downloads: [] };
 });
 
 afterEach(() => {
   delete process.env["FORGEHUB_LFS_MAX_OBJECT_BYTES"];
   delete process.env["FORGEHUB_LFS_QUOTA_BYTES"];
+  delete process.env["FORGEHUB_LFS_REPO_QUOTA_BYTES"];
   delete process.env["FORGEHUB_LFS"];
 });
 
@@ -203,6 +213,26 @@ describe("importLfsObjects (#341)", () => {
       new RegExp(
         "^4 of the 6 Git LFS files didn't come over: 1 is over this server's limit of 34\\.2 KiB per file \\(models/lantern\\.glb\\); " +
           "2 are more than the owner's Git LFS storage limit of 3\\.4 KiB leaves room for \\(1000 bytes used; .+\\); " +
+          "1 isn't on GitHub either \\(art/gone\\.psd\\)\\.$",
+      ),
+    );
+  });
+
+  it("leaves what the repository's own cap has no room for (#349)", async () => {
+    process.env["FORGEHUB_LFS_MAX_OBJECT_BYTES"] = String(35_000);
+    // The repository holds 1000 bytes and may hold 3500; the owner has no cap.
+    process.env["FORGEHUB_LFS_REPO_QUOTA_BYTES"] = String(3_500);
+    H.repoBytes = 1_000;
+    const outcome = await run();
+    const reasons = Object.fromEntries(outcome.missed.map((m) => [m.oid, m.reason]));
+    expect(reasons[sha256(MODEL2)]).toBe("over-limit");
+    expect(reasons[sha256(MODEL)]).toBe("over-repo-cap");
+    expect(reasons[sha256(POSTER)]).toBe("over-repo-cap");
+    expect(asked.downloads.map((d) => d.oid).sort()).toEqual([sha256(BROKEN), sha256(STALLED)].sort());
+    expect(describeLfsMisses(outcome, ["over-limit", "over-repo-cap", "over-cap", "not-on-github"])).toMatch(
+      new RegExp(
+        "^4 of the 6 Git LFS files didn't come over: 1 is over this server's limit of 34\\.2 KiB per file \\(models/lantern\\.glb\\); " +
+          "2 are more than the repository's Git LFS storage limit of 3\\.4 KiB leaves room for \\(1000 bytes used; .+\\); " +
           "1 isn't on GitHub either \\(art/gone\\.psd\\)\\.$",
       ),
     );

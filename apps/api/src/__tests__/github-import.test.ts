@@ -324,7 +324,18 @@ describe("runGithubImport", () => {
 
   /** What the Git LFS step found: nothing to bring, unless a test says otherwise. */
   const lfs = (over: Partial<LfsImportOutcome> = {}): LfsImportOutcome =>
-    ({ objects: 0, fetched: 0, held: 0, missed: [], maxObjectBytes: 2 ** 31, quotaBytes: null, usedBytes: null, ...over });
+    ({
+      objects: 0,
+      fetched: 0,
+      held: 0,
+      missed: [],
+      maxObjectBytes: 2 ** 31,
+      repoQuotaBytes: 12 * 2 ** 30,
+      repoUsedBytes: null,
+      quotaBytes: null,
+      usedBytes: null,
+      ...over,
+    });
 
   beforeEach(() => {
     vi.clearAllMocks();

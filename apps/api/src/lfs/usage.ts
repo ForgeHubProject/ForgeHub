@@ -29,36 +29,63 @@ export async function ownerLfsBytes(owner: LfsOwner): Promise<number> {
   return Number(sum._sum.size ?? 0);
 }
 
+/** The cap an upload would go over: its repository's, or its owner's. */
+export type LfsCap = "repo" | "owner";
+
+/** The bytes a repository stores against its own cap: what it links, less what it inherited as a fork. */
+export async function repoOwnLfsBytes(repoId: string): Promise<number> {
+  const sum = await prisma.lfsObject.aggregate({
+    _sum: { size: true },
+    where: { repos: { some: { repoId, inherited: false } } },
+  });
+  return Number(sum._sum.size ?? 0);
+}
+
 /**
- * Of `wanted`, the objects that storing would take the owner over `quotaBytes`,
- * taken in order: each fits or doesn't given the ones before it. An object the
- * owner already stores costs nothing more.
+ * Of `wanted`, the objects that storing in `repo` would take it over a cap,
+ * taken in order: each fits or doesn't given the ones before it, and is
+ * refused by the first cap it would go over, the repository's or its owner's
+ * (`ownerQuotaBytes` null: no owner cap). An object the repository already
+ * links costs it nothing more, and one the owner already stores costs the
+ * owner nothing more. Objects a fork inherited count for the repository it was
+ * forked from, as they do for the owner.
  */
-export async function overQuota(
-  owner: LfsOwner,
-  quotaBytes: number,
+export async function overLfsCaps(
+  repo: LfsOwner & { id: string },
+  caps: { repoQuotaBytes: number; ownerQuotaBytes: number | null },
   wanted: { oid: string; size: number }[],
-): Promise<{ used: number; over: Set<string> }> {
+): Promise<{ repoUsed: number; ownerUsed: number; over: Map<string, LfsCap> }> {
   const oids = [...new Set(wanted.map((o) => o.oid))];
-  const [used, stored] = await Promise.all([
-    ownerLfsBytes(owner),
-    oids.length === 0
-      ? Promise.resolve([])
-      : prisma.lfsObject.findMany({ where: { oid: { in: oids }, repos: countedLinks(owner) }, select: { oid: true } }),
+  const none = Promise.resolve([] as { oid: string }[]);
+  const [repoUsed, ownerUsed, linked, stored] = await Promise.all([
+    repoOwnLfsBytes(repo.id),
+    caps.ownerQuotaBytes === null ? Promise.resolve(0) : ownerLfsBytes(repo),
+    oids.length === 0 ? none : prisma.repoLfsObject.findMany({ where: { repoId: repo.id, oid: { in: oids } }, select: { oid: true } }),
+    oids.length === 0 || caps.ownerQuotaBytes === null
+      ? none
+      : prisma.lfsObject.findMany({ where: { oid: { in: oids }, repos: countedLinks(repo) }, select: { oid: true } }),
   ]);
-  const counted = new Set(stored.map((o) => o.oid));
-  const over = new Set<string>();
-  let total = used;
+  const inRepo = new Set(linked.map((o) => o.oid));
+  const forOwner = new Set(stored.map((o) => o.oid));
+  const over = new Map<string, LfsCap>();
+  let repoTotal = repoUsed;
+  let ownerTotal = ownerUsed;
   for (const { oid, size } of wanted) {
-    if (counted.has(oid) || over.has(oid)) continue;
-    if (total + size > quotaBytes) {
-      over.add(oid);
+    if (over.has(oid)) continue;
+    const repoCost = inRepo.has(oid) ? 0 : size;
+    const ownerCost = caps.ownerQuotaBytes === null || forOwner.has(oid) ? 0 : size;
+    if (repoTotal + repoCost > caps.repoQuotaBytes) {
+      over.set(oid, "repo");
+    } else if (caps.ownerQuotaBytes !== null && ownerTotal + ownerCost > caps.ownerQuotaBytes) {
+      over.set(oid, "owner");
     } else {
-      total += size;
-      counted.add(oid);
+      repoTotal += repoCost;
+      ownerTotal += ownerCost;
+      inRepo.add(oid);
+      forOwner.add(oid);
     }
   }
-  return { used, over };
+  return { repoUsed, ownerUsed, over };
 }
 
 export type RepoLfsUsage = {
