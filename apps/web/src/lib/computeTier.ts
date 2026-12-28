@@ -166,19 +166,43 @@ export function buildMismatch(meta: FileDiffMeta): BuildMismatch | null {
 // ─── Tier L hand-off ────────────────────────────────────────────────────────────
 
 /**
- * The copyable `forge diff --web` command for Tier L (SPEC-RENDERING §5; the
- * flag shipped in forge P2). With no base (added file / root commit) the range
- * is dropped and forge diffs against the working tree.
+ * The copyable `forge diff --web` command for Tier L (SPEC-RENDERING §5).
+ *
+ * Revisions come first and the path follows `--`, because that is the only
+ * order forge reads: it takes revisions before paths, as git does, and `--`
+ * keeps a path that starts with "-" or looks like a revision a path (#357).
  *
  * Only full SHAs are abbreviated: git resolves any unambiguous SHA prefix, but
  * slicing anything else produces a DIFFERENT ref (a "claude/hub-66" that either
  * errors or, worse, resolves), so any other revision is emitted verbatim.
  */
-export function forgeDiffCommand(path: string, baseSha: string | null, headSha: string): string {
+export function forgeDiffCommand(path: string, baseSha: string, headSha: string): string {
   // Quote the path only when it needs it, so the common case stays clean.
   const p = /[\s"'\\$`]/.test(path) ? `"${path.replace(/(["\\$`])/g, "\\$1")}"` : path;
-  if (!baseSha) return `forge diff --web ${p}`;
-  return `forge diff --web ${p} ${abbreviateRev(baseSha)}..${abbreviateRev(headSha)}`;
+  return `forge diff --web ${abbreviateRev(baseSha)}..${abbreviateRev(headSha)} -- ${p}`;
+}
+
+/** What Tier L offers for one file: a command to run, or why there is none yet. */
+export type ForgeHandoff = { command: string; unavailable?: never } | { command?: never; unavailable: string };
+
+/**
+ * The Tier L hand-off for a file, or why one forge command can't compute it.
+ *
+ * An added file needs nothing special: the base has no file at the path, so
+ * forge shows everything in it as new. A renamed file is the same, compared at
+ * its new path: Tier L shows it as a new file rather than tracing it back to
+ * the old one.
+ *
+ * A root commit has no base revision to name. `forge diff` takes neither the
+ * empty tree nor `<sha>^!` as one, and with a single revision it compares that
+ * revision against the working tree, which is a different diff. Until forge
+ * can show a commit's change in the browser (#357), the panel says so.
+ */
+export function forgeHandoff(meta: Pick<FileDiffMeta, "path" | "baseSha" | "headSha">): ForgeHandoff {
+  if (!meta.baseSha) {
+    return { unavailable: "forge can't compare a file in a repository's first commit yet." };
+  }
+  return { command: forgeDiffCommand(meta.path, meta.baseSha, meta.headSha) };
 }
 
 /** A full SHA shortened for paste-friendliness; anything else left alone. */

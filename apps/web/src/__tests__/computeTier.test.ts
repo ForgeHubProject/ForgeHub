@@ -8,6 +8,7 @@ import {
   buildMismatch,
   clearTierPreference,
   forgeDiffCommand,
+  forgeHandoff,
   formatBytes,
   getGlobalTierPreference,
   getTierPreference,
@@ -278,20 +279,27 @@ describe("buildMismatch (pin vs. executing build)", () => {
 });
 
 describe("forgeDiffCommand (Tier L hand-off)", () => {
-  it("emits the documented forge diff --web shape with an abbreviated range", () => {
+  // forge reads revisions before paths, as git does: the path-first shape this
+  // used to emit failed with "needs exactly one file to render" (#357). The
+  // order is also checked against a real forge build in forgeCommand.real.test.ts.
+  it("puts the abbreviated range first and the path after --", () => {
     expect(forgeDiffCommand("scene/model.gltf", "a".repeat(40), "b".repeat(40))).toBe(
-      `forge diff --web scene/model.gltf ${"a".repeat(12)}..${"b".repeat(12)}`,
+      `forge diff --web ${"a".repeat(12)}..${"b".repeat(12)} -- scene/model.gltf`,
     );
-  });
-
-  it("drops the range when there is no base (added file / root commit)", () => {
-    expect(forgeDiffCommand("model.gltf", null, "b".repeat(40))).toBe("forge diff --web model.gltf");
   });
 
   it("quotes a path that needs it", () => {
-    expect(forgeDiffCommand("my scene/model.gltf", null, "b".repeat(40))).toBe(
-      'forge diff --web "my scene/model.gltf"',
+    expect(forgeDiffCommand("my scene/model.gltf", "a".repeat(40), "b".repeat(40))).toBe(
+      `forge diff --web ${"a".repeat(12)}..${"b".repeat(12)} -- "my scene/model.gltf"`,
     );
+    expect(forgeDiffCommand('a"$b`c\\.gltf', "main", "dev")).toBe(
+      'forge diff --web main..dev -- "a\\"\\$b\\`c\\\\.gltf"',
+    );
+  });
+
+  // After `--` a leading dash is a path, not a flag, so it needs no quoting.
+  it("leaves a dash-led path bare, since -- already marks it a path", () => {
+    expect(forgeDiffCommand("-v.gltf", "main", "dev")).toBe("forge diff --web main..dev -- -v.gltf");
   });
 
   // Regression (#66 P4 review): the PR file view hands down the head BRANCH,
@@ -300,10 +308,10 @@ describe("forgeDiffCommand (Tier L hand-off)", () => {
   // to something else. Only a real SHA has an unambiguous-prefix property.
   it("never truncates a revision that is not a full SHA", () => {
     expect(forgeDiffCommand("model.gltf", "a".repeat(40), "claude/hub-66-p4-compute-tiers")).toBe(
-      `forge diff --web model.gltf ${"a".repeat(12)}..claude/hub-66-p4-compute-tiers`,
+      `forge diff --web ${"a".repeat(12)}..claude/hub-66-p4-compute-tiers -- model.gltf`,
     );
     expect(forgeDiffCommand("model.gltf", "main", "feature/x")).toBe(
-      "forge diff --web model.gltf main..feature/x",
+      "forge diff --web main..feature/x -- model.gltf",
     );
   });
 
@@ -313,5 +321,36 @@ describe("forgeDiffCommand (Tier L hand-off)", () => {
     expect(abbreviateRev("v1.2.3")).toBe("v1.2.3");
     // A short SHA is already unambiguous-ish and is not ours to re-cut.
     expect(abbreviateRev("c68a22e")).toBe("c68a22e");
+  });
+});
+
+describe("forgeHandoff (Tier L: a command, or why there is none)", () => {
+  it("gives the command for an edited file", () => {
+    expect(forgeHandoff(meta())).toEqual({
+      command: `forge diff --web ${"a".repeat(12)}..${"b".repeat(12)} -- scene/model.gltf`,
+    });
+  });
+
+  // An added or deleted file still has a base commit; forge serves the missing
+  // side as absent, which is the right diff.
+  it("gives the command for an added file (base commit, no base blob)", () => {
+    expect(forgeHandoff(meta({ baseSize: null })).command).toBeDefined();
+  });
+
+  // The old fallback, `forge diff --web <path>`, compared HEAD with the
+  // working tree: a different diff, and a wrong one whenever the clone had
+  // local changes or another branch checked out.
+  it("has no command for a root commit, and says why", () => {
+    const h = forgeHandoff(meta({ baseSha: null, baseSize: null }));
+    expect(h.command).toBeUndefined();
+    expect(h.unavailable).toMatch(/first commit/);
+  });
+
+  // A rename is compared at its new path, where the base has nothing, so forge
+  // shows it as a new file; Tier L doesn't trace it back to the old path.
+  it("gives a renamed file the command for its new path", () => {
+    expect(forgeHandoff(meta({ path: "moved/model.gltf", baseSize: null }))).toEqual({
+      command: `forge diff --web ${"a".repeat(12)}..${"b".repeat(12)} -- moved/model.gltf`,
+    });
   });
 });

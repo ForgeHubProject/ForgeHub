@@ -192,7 +192,7 @@ describe("GET /repos/:handle/:name/filediff-meta", () => {
   });
 
   // Regression (#66 P4 review): the client pastes headSha into the Tier-L
-  // `forge diff --web <base>..<head>` command and abbreviates it, and keys its
+  // `forge diff --web <base>..<head> -- <path>` command and abbreviates it, and keys its
   // meta cache on it. Echoing back a branch name corrupted both.
   it("resolves a branch ref to its commit SHA", async () => {
     const res = await get(`path=model.gltf&sha=feature`);

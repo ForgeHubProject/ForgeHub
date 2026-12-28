@@ -5,7 +5,7 @@ import {
   assessBrowserTier,
   browserDownloadLabel,
   buildMismatch,
-  forgeDiffCommand,
+  forgeHandoff,
   resolveTierPreference,
   setGlobalTierPreference,
   setTierPreference,
@@ -302,15 +302,30 @@ export function BrowserComputeGate({ meta, onCompute }: { meta: FileDiffMeta; on
  * bytes leave ForgeHub — the blobs are already in the user's clone.
  */
 export function LocalHandoffPanel({ meta }: { meta: FileDiffMeta }) {
-  const command = forgeDiffCommand(meta.path, meta.baseSha, meta.headSha);
+  const handoff = forgeHandoff(meta);
   return (
     <div className="px-4 py-3">
       <BuildMismatchBanner meta={meta} />
-      <p className="text-fh-sm text-fh-fg-muted">
-        Render this diff on your machine — run in your clone (nothing downloads from ForgeHub):
-      </p>
-      <CopyableCommand command={command} />
+      {handoff.command !== undefined ? (
+        <>
+          <p className="text-fh-sm text-fh-fg-muted">
+            Render this diff on your machine — run in your clone (nothing downloads from ForgeHub):
+          </p>
+          <CopyableCommand command={handoff.command} />
+        </>
+      ) : (
+        <ForgeUnavailable reason={handoff.unavailable} />
+      )}
     </div>
+  );
+}
+
+/** Why Tier L has no command for this file, in place of one that would mislead (#357). */
+function ForgeUnavailable({ reason }: { reason: string }) {
+  return (
+    <p className="text-fh-sm text-fh-fg-muted">
+      {reason} Pick the server or browser tier for this file instead.
+    </p>
   );
 }
 
@@ -388,8 +403,9 @@ export function SlowServerNudge({
 /**
  * Replaces the dead-end "Semantic diff unavailable" line when /filediff 413s
  * (issue #185): the server refused, so this offers the two ways to compute it
- * off-server instead of stopping. The Tier L command is always shown once meta
- * has loaded — zero download, no ceiling. Tier B is offered only where
+ * off-server instead of stopping. The Tier L command is shown once meta has
+ * loaded — zero download, no ceiling — unless forge can't express this diff
+ * yet, which the card says instead (forgeHandoff). Tier B is offered only where
  * feasible: it shares the same wasm engine and has its own (independent, see
  * computeTier.ts) per-blob ceiling, so a file oversized enough for the server
  * is often oversized for Tier B too.
@@ -408,12 +424,7 @@ export function OversizedFileCard({
     <div className="px-4 py-3">
       <p className="text-fh-sm text-fh-fg-muted">{message}. Compute it yourself instead:</p>
       {meta ? (
-        <div className="mt-3">
-          <p className="text-fh-sm text-fh-fg-muted">
-            Render on your machine — nothing downloads from ForgeHub:
-          </p>
-          <CopyableCommand command={forgeDiffCommand(meta.path, meta.baseSha, meta.headSha)} />
-        </div>
+        <OversizedHandoff meta={meta} />
       ) : (
         <p className="mt-3 text-fh-sm text-fh-fg-subtle italic">Resolving revisions…</p>
       )}
@@ -426,6 +437,19 @@ export function OversizedFileCard({
           Compute in browser ({browserDownloadLabel(meta!)})
         </button>
       )}
+    </div>
+  );
+}
+
+function OversizedHandoff({ meta }: { meta: FileDiffMeta }) {
+  const handoff = forgeHandoff(meta);
+  if (handoff.command === undefined) {
+    return <p className="mt-3 text-fh-sm text-fh-fg-muted">{handoff.unavailable}</p>;
+  }
+  return (
+    <div className="mt-3">
+      <p className="text-fh-sm text-fh-fg-muted">Render on your machine — nothing downloads from ForgeHub:</p>
+      <CopyableCommand command={handoff.command} />
     </div>
   );
 }

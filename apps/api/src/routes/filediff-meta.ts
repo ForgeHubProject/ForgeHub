@@ -12,7 +12,7 @@ import { wasmModuleUrl } from "../fhr/wasm-assets.js";
 // offer and to be honest about what each costs (SPEC-RENDERING §4–§5):
 //
 //   - the blob SHAs + byte sizes → Tier B's download-cost disclosure and the
-//     Tier L `forge diff --web <path> <base>..<head>` hand-off command
+//     Tier L `forge diff --web <base>..<head> -- <path>` hand-off command
 //   - whether the manifest declares a wasm build → Tier B capability detection
 //   - the manifest's current build vs. the repo's `.forge/handlers` pin →
 //     surfacing build skew loudly instead of silently rendering a diff a
