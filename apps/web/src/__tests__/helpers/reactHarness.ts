@@ -109,6 +109,15 @@ function useEffect(fn: () => unknown, deps?: unknown[]): void {
   self.pending.push({ index: i, fn, deps });
 }
 
+// A stable id per call site, like React's: kept in a ref slot so it survives
+// re-renders.
+let nextId = 0;
+function useId(): string {
+  const ref = useRef<string | null>(null);
+  if (ref.current === null) ref.current = `:h${nextId++}:`;
+  return ref.current;
+}
+
 /** Spread over the real `react` module in a `vi.mock` factory. */
 export const harnessHooks = {
   useState,
@@ -117,6 +126,7 @@ export const harnessHooks = {
   useCallback,
   useEffect,
   useLayoutEffect: useEffect,
+  useId,
 };
 
 export type Mounted<P> = {

@@ -1,7 +1,28 @@
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { cx } from "./cx";
 
 type Align = "start" | "end";
+
+/** Gap between the trigger and the panel, in px (the inline panel's `top-[calc(100%+6px)]`). */
+const PANEL_GAP = 6;
+
+/**
+ * Where a portaled panel goes: fixed to the viewport, just below the trigger,
+ * lined up on the same edge the inline panel uses (`right-0` / `left-0`).
+ * `viewportWidth` is the layout viewport without the scrollbar
+ * (`document.documentElement.clientWidth`), which is what `right` measures from.
+ */
+export function portalPanelPosition(
+  anchor: Pick<DOMRect, "bottom" | "left" | "right">,
+  viewportWidth: number,
+  align: Align,
+): React.CSSProperties {
+  const top = anchor.bottom + PANEL_GAP;
+  return align === "end"
+    ? { position: "fixed", top, right: viewportWidth - anchor.right }
+    : { position: "fixed", top, left: anchor.left };
+}
 
 type DropdownMenuProps = {
   /** The clickable trigger. Cloned with the required aria/ref wiring. */
@@ -23,6 +44,16 @@ type DropdownMenuProps = {
   stayOpen?: boolean;
   /** Placeholder for the search input (function-children menus only). */
   searchPlaceholder?: string;
+  /**
+   * Render the open panel on `document.body`, fixed below the trigger, instead
+   * of inside the trigger's box. For triggers that sit in a box that would trap
+   * the panel: a sticky header with its own z-index is a stacking context, so a
+   * later sibling (the next file's header) paints over the panel whatever the
+   * panel's z-index; an `overflow-hidden` card clips it. The panel stays a
+   * child in the React tree, so React events from it still bubble to the
+   * trigger's ancestors.
+   */
+  portal?: boolean;
   className?: string;
 };
 
@@ -46,10 +77,13 @@ export function DropdownMenu({
   width,
   stayOpen = false,
   searchPlaceholder = "Filter…",
+  portal = false,
   className,
 }: DropdownMenuProps) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
+  // Portaled panels only: where the panel sits, measured from the trigger.
+  const [placement, setPlacement] = useState<React.CSSProperties | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLElement>(null);
@@ -72,11 +106,34 @@ export function DropdownMenu({
   useEffect(() => {
     if (!open) return;
     function onPointer(e: MouseEvent) {
-      if (rootRef.current && !rootRef.current.contains(e.target as Node)) setOpen(false);
+      const target = e.target as Node;
+      // A portaled panel is outside rootRef in the DOM: a press on it is not an
+      // outside click.
+      if (panelRef.current?.contains(target)) return;
+      if (rootRef.current && !rootRef.current.contains(target)) setOpen(false);
     }
     document.addEventListener("mousedown", onPointer);
     return () => document.removeEventListener("mousedown", onPointer);
   }, [open]);
+
+  // A portaled panel is fixed to the viewport, so it follows the trigger by
+  // hand: measured before paint, then again on any scroll (capture, so scrolls
+  // inside containers count too) or resize. A trigger in a sticky header stays
+  // put while the page scrolls under it, and the panel stays with it.
+  useLayoutEffect(() => {
+    if (!open || !portal) return;
+    function place() {
+      const rect = rootRef.current?.getBoundingClientRect();
+      if (rect) setPlacement(portalPanelPosition(rect, document.documentElement.clientWidth, align));
+    }
+    place();
+    window.addEventListener("scroll", place, true);
+    window.addEventListener("resize", place);
+    return () => {
+      window.removeEventListener("scroll", place, true);
+      window.removeEventListener("resize", place);
+    };
+  }, [open, portal, align]);
 
   // Focus the search input (searchable) or the first item when the menu opens,
   // and start each visit with a cleared query.
@@ -167,56 +224,61 @@ export function DropdownMenu({
     </span>
   );
 
+  const panel = open ? (
+    <div
+      ref={panelRef}
+      onKeyDown={onPanelKeyDown}
+      onClick={onPanelClick}
+      className={cx(
+        "z-50 min-w-[180px] py-1",
+        "bg-fh-surface border border-fh-border rounded-md shadow-overlay",
+        "animate-fh-pop-in origin-top",
+        !portal && "absolute top-[calc(100%+6px)]",
+        !portal && (align === "end" ? "right-0" : "left-0"),
+      )}
+      // Until the first measurement (before paint) a portaled panel sits at
+      // the viewport origin; it is never painted there.
+      style={portal ? { ...(placement ?? { position: "fixed", top: 0, left: 0 }), width } : { width }}
+    >
+      {searchable && (
+        <div data-menu-search className="px-2 pb-1 pt-0.5 border-b border-fh-border-muted mb-1">
+          <input
+            ref={searchRef}
+            type="text"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder={searchPlaceholder}
+            aria-label={searchPlaceholder}
+            className={cx(
+              "w-full h-7 px-2 text-fh-sm bg-fh-surface text-fh-fg border border-fh-border rounded-md",
+              "placeholder:text-fh-fg-placeholder outline-none",
+              "focus:border-fh-accent-emphasis focus:shadow-[0_0_0_3px_rgb(var(--fh-accent-emphasis)/0.3)]",
+            )}
+          />
+        </div>
+      )}
+      {/*
+        `role="menu"` belongs to the row list, not the popup shell: a menu may
+        only own menuitem-role children, so the search box has to sit outside it
+        or screen readers mis-announce it. Searchable lists can get long — cap
+        and scroll them; plain menus keep their natural height.
+      */}
+      <div
+        id={menuId}
+        role="menu"
+        className={searchable ? "max-h-80 overflow-y-auto" : undefined}
+      >
+        {typeof children === "function" ? children(query) : children}
+      </div>
+    </div>
+  ) : null;
+
   return (
     <div ref={rootRef} className={cx("relative inline-block", className)}>
       <span aria-haspopup="menu" aria-expanded={open} aria-controls={open ? menuId : undefined}>
         {clonedTrigger}
       </span>
-      {open && (
-        <div
-          ref={panelRef}
-          onKeyDown={onPanelKeyDown}
-          onClick={onPanelClick}
-          className={cx(
-            "absolute top-[calc(100%+6px)] z-50 min-w-[180px] py-1",
-            "bg-fh-surface border border-fh-border rounded-md shadow-overlay",
-            "animate-fh-pop-in origin-top",
-            align === "end" ? "right-0" : "left-0",
-          )}
-          style={{ width }}
-        >
-          {searchable && (
-            <div data-menu-search className="px-2 pb-1 pt-0.5 border-b border-fh-border-muted mb-1">
-              <input
-                ref={searchRef}
-                type="text"
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                placeholder={searchPlaceholder}
-                aria-label={searchPlaceholder}
-                className={cx(
-                  "w-full h-7 px-2 text-fh-sm bg-fh-surface text-fh-fg border border-fh-border rounded-md",
-                  "placeholder:text-fh-fg-placeholder outline-none",
-                  "focus:border-fh-accent-emphasis focus:shadow-[0_0_0_3px_rgb(var(--fh-accent-emphasis)/0.3)]",
-                )}
-              />
-            </div>
-          )}
-          {/*
-            `role="menu"` belongs to the row list, not the popup shell: a menu may
-            only own menuitem-role children, so the search box has to sit outside it
-            or screen readers mis-announce it. Searchable lists can get long — cap
-            and scroll them; plain menus keep their natural height.
-          */}
-          <div
-            id={menuId}
-            role="menu"
-            className={searchable ? "max-h-80 overflow-y-auto" : undefined}
-          >
-            {typeof children === "function" ? children(query) : children}
-          </div>
-        </div>
-      )}
+      {panel && (portal ? createPortal(panel, document.body) : panel)}
     </div>
   );
 }
