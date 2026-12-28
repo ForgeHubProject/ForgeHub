@@ -141,9 +141,10 @@ describe.skipIf(!FORGE_BIN || process.platform === "win32")("Tier L command agai
           reject(new Error(`forge exited ${code} without serving:\n${out}`));
         });
       });
-      const origin = new URL(url).origin;
+      // Relative to the page forge printed: forge serves it under a secret path
+      // (ForgeHubProject/forge#76), and at the server's root before that.
       const blob = async (side: string) => {
-        const res = await fetch(`${origin}/blob/${side}`);
+        const res = await fetch(new URL(`blob/${side}`, url));
         return res.ok ? res.text() : null;
       };
       return { base: await blob("base"), head: await blob("head") };
