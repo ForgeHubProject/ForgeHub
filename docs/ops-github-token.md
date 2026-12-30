@@ -1,53 +1,79 @@
-# GitHub Token Runbook for ForgeHub
+# Server GitHub token
 
-**Why the token matters**
+Without `FORGEHUB_GITHUB_TOKEN`, the whole server shares GitHub's **60 requests
+an hour**. Importing an organization with its issues uses that up in minutes,
+and then every import waits for the hour to reset. With a token the limit is
+**5,000**. See [#321](https://github.com/ForgeHubProject/ForgeHub/issues/321).
 
-- Without `FORGEHUB_GITHUB_TOKEN`, the server is limited to **60 GitHub API requests per hour**.
-- With a fine-grained token, the limit is **5,000 requests per hour**.
-- Importing organizations with issues (#308) consumes the hourly quota quickly, causing all subsequent imports to wait for the window to reset.
+Setting the token on the live server is an ops action; this page is the runbook
+so an operator can create it, put it in the env compose already forwards, and
+verify it took effect.
 
-**How to create a fine-grained PAT**
+## Create a fine-grained PAT
 
-1. On a **dedicated GitHub account** (not your personal account).
-2. Navigate to **Settings → Developer settings → Personal access tokens → Fine-grained tokens**.
-3. Set the token name to something like `forgehub-server`.
-4. **Repository access**: `Public repositories` — `Read only`.
-5. **Expiration**: Set an expiry date (e.g., 90 days) with a reminder to rotate.
-6. **No account or organization permissions** — the import only reads public data.
-7. Click **Generate** and copy the token immediately (it won't be shown again).
+Use a **dedicated GitHub account**, not anyone's own.
 
-**How to set it on the VPS outside compose**
+1. Sign in as that account.
+2. [Create a fine-grained personal access token](https://github.com/settings/personal-access-tokens/new).
+3. Repository access: **Public repositories (read-only)**.
+4. Account permissions: none.
+5. Organization permissions: none.
 
-1. SSH into the live server.
-2. Add the token to the API process environment (outside the `docker-compose.yml` checked-in files):
-   - Add `FORGEHUB_GITHUB_TOKEN=<token>` to the shell profile (e.g. `~/.bashrc` or `/etc/environment`), **or**
-   - Add it to the systemd override for the API service: `systemctl edit forgehub-api`, then add `Environment=FORGEHUB_GITHUB_TOKEN=<token>`.
-3. **Do NOT** put it in a `.env` file that compose reads — the issue explicitly says to keep it outside compose.
-4. Restart the API service: `systemctl restart forgehub-api` (or `docker compose restart forgehub-api` if using compose).
+The import only reads public data, and the API refuses a private repository even
+when the token could see it.
 
-**How to verify the token took effect**
+Give the token an expiry and a reminder to rotate it.
 
-```bash
-curl -s http://localhost:3000/server/info | jq .githubTokenConfigured
+## Set it on the VPS
+
+The checked-in compose files already forward the variable
+(`FORGEHUB_GITHUB_TOKEN: "${FORGEHUB_GITHUB_TOKEN:-}"` in
+`deploy/docker-compose.yml`). Put the value in the env file compose reads, which
+is gitignored and is not in the repository:
+
+1. On the VPS, edit `deploy/.env` (copied from `deploy/.env.example`).
+2. Set `FORGEHUB_GITHUB_TOKEN=` to the token.
+3. Recreate the container so it picks up the new env (`restart` is not enough):
+
+```sh
+cd /opt/forgehub/deploy   # or wherever deploy/ lives
+podman-compose up -d
 ```
 
-- Returns `true` when the env var is set to a non-empty trimmed value.
-- Returns `false` when unset or empty/whitespace.
+Do not put the token in a compose file that is checked in.
 
-**What failure looks like when expired**
+## Verify
 
-When GitHub refuses an expired token, imports output:
+`GET /server/info` is public (no auth). It reports a boolean only — never the
+token or any prefix of it.
 
+On the VPS (compose binds the site to loopback):
+
+```sh
+curl -s http://127.0.0.1:8080/server/info | jq .githubTokenConfigured
 ```
-GitHub refused this server's token. Ask the server's administrator to replace it.
+
+Through the public site:
+
+```sh
+curl -s https://forgehubcode.com/server/info | jq .githubTokenConfigured
 ```
 
-This string appears in `apps/api/src/github-import.ts` line 127 (the `401 && token` branch of `githubApi`).
+`true` means the env var is a non-empty trimmed string. `false` means it is
+unset, empty, or whitespace. The flag does not check that GitHub still accepts
+the token.
 
-**Already-true guarantees (no code changes needed)**
+## When the token is expired or revoked
 
-- Git's environment strips the server's token: `withoutGithubToken` in `github-import.ts` ensures git fetch never offers it.
-- The token is **never logged** and **never sent to the browser**.
-- Only API lookups send the token; all `git` subprocesses run without it.
+Imports fail with:
 
-**Link**: [Issue #321](https://github.com/ForgeHubProject/ForgeHub/issues/321)
+> GitHub refused this server's token. Ask the server's administrator to replace it.
+
+That is the `401` branch in `apps/api/src/github-import.ts` when the *server's*
+token was sent. Replace the value in `deploy/.env` and recreate the container.
+
+## Already true in the code
+
+- Only API lookups send the token. git's environment strips it, so a fetch never
+  offers it (`withoutGithubToken` in `apps/api/src/github-import.ts`).
+- It is never logged and never sent to the browser.
