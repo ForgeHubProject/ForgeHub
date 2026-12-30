@@ -368,4 +368,21 @@ describe.skipIf(!HAVE_GIT_LFS)("Git LFS over SSH with the real git-lfs client", 
     expect(unlocked.code, unlocked.stderr).toBe(0);
     expect(H.locks).toHaveLength(0);
   }, 60000);
+
+  // #350, over SSH: the same limit reaches the hook through the SSH server.
+  it("refuses a file over the limit outside Git LFS over SSH", async () => {
+    process.env["FORGEHUB_MAX_FILE_BYTES_OUTSIDE_LFS"] = String(64 * 1024);
+    try {
+      const clone = await tempDir("fh-lfs-ssh-large-");
+      expect((await git(["clone", "-q", remote, clone], keys.user.path)).code).toBe(0);
+      await writeFile(join(clone, "scan.ply"), randomBytes(100 * 1024));
+      await git(["add", "scan.ply"], keys.user.path, clone);
+      await git(["commit", "-q", "-m", "Add the scan, outside LFS"], keys.user.path, clone);
+      const refused = await git(["push", "origin", "main"], keys.user.path, clone);
+      expect(refused.code).not.toBe(0);
+      expect(refused.stderr).toContain("scan.ply is 100 KiB, over this server's 64 KiB limit for files outside Git LFS.");
+    } finally {
+      delete process.env["FORGEHUB_MAX_FILE_BYTES_OUTSIDE_LFS"];
+    }
+  }, 60000);
 });

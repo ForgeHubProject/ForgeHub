@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
-import { DEFAULT_REPO_QUOTA_BYTES, checkLfsSettings, formatBytes, lfsEnabled, lfsLimitsFor } from "../lfs/settings.js";
+import { DEFAULT_REPO_QUOTA_BYTES, checkLfsSettings, formatBytes, lfsEnabled, lfsLimitsFor, maxFileBytesOutsideLfs } from "../lfs/settings.js";
+import { pusherEnv } from "../git-push-shared.js";
 import { signLfsLink, verifyLfsLink } from "../lfs/links.js";
 
 const owner = { ownerId: "alice", orgId: null };
@@ -44,6 +45,28 @@ describe("LFS settings", () => {
       ).toThrow("FORGEHUB_LFS_REPO_QUOTA_BYTES");
     }
     expect(() => checkLfsSettings({})).not.toThrow();
+  });
+
+  // #350
+  it("refuses files over 100 MiB outside Git LFS unless the server says otherwise", () => {
+    expect(maxFileBytesOutsideLfs({})).toBe(100 * 1024 ** 2);
+    expect(maxFileBytesOutsideLfs({ FORGEHUB_MAX_FILE_BYTES_OUTSIDE_LFS: " 52428800 " })).toBe(52428800);
+    expect(maxFileBytesOutsideLfs({ FORGEHUB_MAX_FILE_BYTES_OUTSIDE_LFS: "OFF" })).toBeNull();
+    // With LFS off there's nowhere else for a large file to go, so nothing is refused.
+    expect(maxFileBytesOutsideLfs({ FORGEHUB_LFS: "off" })).toBeNull();
+    for (const bad of ["0", "-5", "100MB", "1e9", "no"]) {
+      expect(() => checkLfsSettings({ FORGEHUB_MAX_FILE_BYTES_OUTSIDE_LFS: bad }), bad).toThrow(
+        'FORGEHUB_MAX_FILE_BYTES_OUTSIDE_LFS must be a whole number of bytes above 0, or "off"',
+      );
+    }
+  });
+
+  it("hands the push hook the effective limit, and never one from elsewhere in the environment", () => {
+    expect(pusherEnv("u1", {})).toMatchObject({ FORGEHUB_PUSHER_ID: "u1", FORGEHUB_HOOK_MAX_FILE_BYTES: String(100 * 1024 ** 2) });
+    expect(pusherEnv(undefined, { FORGEHUB_MAX_FILE_BYTES_OUTSIDE_LFS: "2048" }).FORGEHUB_HOOK_MAX_FILE_BYTES).toBe("2048");
+    const off = pusherEnv(undefined, { FORGEHUB_MAX_FILE_BYTES_OUTSIDE_LFS: "off", FORGEHUB_HOOK_MAX_FILE_BYTES: "1", FORGEHUB_PUSHER_ID: "x" });
+    expect(off).not.toHaveProperty("FORGEHUB_HOOK_MAX_FILE_BYTES");
+    expect(off).not.toHaveProperty("FORGEHUB_PUSHER_ID");
   });
 
   it("writes limits the way a person reads them", () => {

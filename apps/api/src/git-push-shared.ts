@@ -11,6 +11,7 @@ import { installPreReceiveHook } from "./git-hooks.js";
 import { syncProtectionConfig } from "./branch-protection.js";
 import { syncProtectedTagsConfig } from "./protected-tags.js";
 import { syncLfsLocksConfig } from "./lfs/locks.js";
+import { maxFileBytesOutsideLfs } from "./lfs/settings.js";
 import { markFormatsStale } from "./repo-formats.js";
 import { recordRefUpdates } from "./activity-log.js";
 
@@ -47,12 +48,19 @@ export async function snapshotHeadShas(repoPath: string): Promise<Map<string, st
   return shas;
 }
 
-/** receive-pack's environment: whose push it is, for the pre-receive hook's Git LFS lock check. */
-export function pusherEnv(userId: string | undefined): NodeJS.ProcessEnv {
-  const env = { ...process.env };
-  delete env["FORGEHUB_PUSHER_ID"];
-  if (userId) env["FORGEHUB_PUSHER_ID"] = userId;
-  return env;
+/**
+ * receive-pack's environment, for the pre-receive hook: whose push it is, for
+ * its Git LFS lock check, and the largest file it lets into git itself rather
+ * than Git LFS (#350), unset when there's no such limit.
+ */
+export function pusherEnv(userId: string | undefined, env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const out = { ...env };
+  delete out["FORGEHUB_PUSHER_ID"];
+  delete out["FORGEHUB_HOOK_MAX_FILE_BYTES"];
+  if (userId) out["FORGEHUB_PUSHER_ID"] = userId;
+  const max = maxFileBytesOutsideLfs(env);
+  if (max !== null) out["FORGEHUB_HOOK_MAX_FILE_BYTES"] = String(max);
+  return out;
 }
 
 /**

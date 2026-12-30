@@ -3,6 +3,7 @@ import type { FastifyInstance } from "fastify";
 import { sshHostKeyPath } from "../git-storage.js";
 import { oauthConfig } from "./github-link.js";
 import { registrationMode } from "../registration.js";
+import { maxFileBytesOutsideLfs } from "../lfs/settings.js";
 import { sshClientConfig } from "../ssh/config.js";
 import { fingerprintFromRaw, parsePublicKey } from "../ssh/keys.js";
 
@@ -89,6 +90,9 @@ export async function serverInfoRoutes(app: FastifyInstance) {
       registration: registrationMode(),
       // Whether "Link GitHub account" is on (#320), so the settings menu can hide it.
       githubLink: oauthConfig() !== null,
+      // The largest file a push may put in git itself rather than Git LFS (#350),
+      // null for no limit: forge decides what's large by the same number.
+      maxFileBytesOutsideLfs: maxFileBytesOutsideLfs(),
       build: buildInfo(),
     };
   });

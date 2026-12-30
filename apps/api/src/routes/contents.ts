@@ -6,7 +6,7 @@ import { runPostReceiveEffects, snapshotHeadShas } from "../git-push-shared.js";
 import { resolveActorIdentity } from "../pull-merge.js";
 import { cleanPath, commitChanges, type FileChange } from "../web-commit.js";
 import { lockedMessage, locksHeldByOthers } from "../lfs/locks.js";
-import { lfsEnabled } from "../lfs/settings.js";
+import { lfsEnabled, maxFileBytesOutsideLfs } from "../lfs/settings.js";
 import { storeLfsFiles } from "../lfs/store.js";
 
 /** GitHub's web limits: 25 MiB a file; we cap one commit at 50 MiB and 100 changes. */
@@ -124,10 +124,15 @@ export async function contentRoutes(app: FastifyInstance) {
         author: await resolveActorIdentity(userId),
         // Files .gitattributes sends to Git LFS are stored there, as a push from `git lfs` would (#344).
         storeLfs: lfsEnabled() ? (files) => storeLfsFiles(repo, files) : undefined,
+        // The pre-receive hook's limit for files outside Git LFS (#350), which this commit doesn't pass through.
+        maxFileBytesOutsideLfs: maxFileBytesOutsideLfs(),
       });
 
       if (!result.ok && result.reason === "lfs") {
         return reply.status(result.status).send({ error: result.detail, reason: result.reason });
+      }
+      if (!result.ok && result.reason === "large") {
+        return reply.status(413).send({ error: result.detail, reason: result.reason });
       }
       if (!result.ok) {
         const status = result.reason === "invalid" ? 400 : result.reason === "missing" ? 404 : 409;

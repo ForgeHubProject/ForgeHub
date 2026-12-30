@@ -36,6 +36,15 @@ export const LFS_LOCKS_CONFIG_BASENAME = "forgehub-lfs-locks";
  *    comes in FORGEHUB_PUSHER_ID (unset for a deploy key, which holds no locks).
  *    "New" is what no ref reached before the push (`--not --all`), so moving a
  *    branch onto commits the server already had isn't checked again.
+ *
+ * And one from receive-pack's environment (git-push-shared.ts pusherEnv):
+ *  - files outside Git LFS (#350): FORGEHUB_HOOK_MAX_FILE_BYTES, when set, is the
+ *    largest file new commits may put in git itself. A larger one is refused,
+ *    each named with its size, followed by the commands that move it into Git
+ *    LFS: `git lfs migrate import` for the unpushed commits (it also adds the
+ *    pattern to .gitattributes, which is why there's no `git lfs track` first:
+ *    that would leave .gitattributes changed, and migrate refuses a dirty tree),
+ *    then `git push`. A Git LFS pointer is a few hundred bytes, so it passes.
  */
 const PRE_RECEIVE_HOOK = `#!/bin/sh
 # ForgeHub protection — pre-receive hook. Managed by ForgeHub; do not edit.
@@ -47,7 +56,7 @@ GITDIR=$(git rev-parse --git-dir 2>/dev/null) || GITDIR=.
 CONF="$GITDIR/${PROTECTION_CONFIG_BASENAME}"
 TAGCONF="$GITDIR/${PROTECTED_TAGS_CONFIG_BASENAME}"
 LOCKCONF="$GITDIR/${LFS_LOCKS_CONFIG_BASENAME}"
-[ -f "$CONF" ] || [ -f "$TAGCONF" ] || [ -f "$LOCKCONF" ] || exit 0
+[ -f "$CONF" ] || [ -f "$TAGCONF" ] || [ -f "$LOCKCONF" ] || [ -n "$FORGEHUB_HOOK_MAX_FILE_BYTES" ] || exit 0
 ZERO=0000000000000000000000000000000000000000
 TAB=$(printf '\\t')
 # The paths someone other than the pusher has locked, as this script's arguments.
@@ -59,8 +68,31 @@ if [ -f "$LOCKCONF" ]; then
     set -- "$@" "\${rest#*"$TAB"}"
   done < "$LOCKCONF"
 fi
+# A byte count as people read one: 300 bytes, 100 MiB, 7.2 GiB.
+human() {
+  awk -v n="$1" 'BEGIN { split("bytes KiB MiB GiB TiB", u, " "); i = 1
+    while (n >= 1024 && i < 5) { n /= 1024; i++ }
+    if (i == 1) printf "%d bytes", n; else if (n == int(n)) printf "%d %s", n, u[i]; else printf "%.1f %s", n, u[i] }'
+}
+# Files over the limit outside Git LFS, one "<size><TAB><path>" line each, from every ref.
+BIG=
 rc=0
 while read -r oldsha newsha ref; do
+  # Files outside Git LFS: no new commit may put a file over the limit in git itself.
+  if [ -n "$FORGEHUB_HOOK_MAX_FILE_BYTES" ] && [ "$newsha" != "$ZERO" ]; then
+    found=$(git rev-list --objects "$newsha" --not --all |
+      git cat-file --batch-check='%(objecttype) %(objectsize) %(rest)' |
+      while read -r type size path; do
+        if [ "$type" = blob ] && [ "$size" -gt "$FORGEHUB_HOOK_MAX_FILE_BYTES" ]; then
+          printf '%s\\t%s\\n' "$size" "$path"
+        fi
+      done)
+    if [ -n "$found" ]; then
+      BIG="$BIG$found
+"
+      rc=1
+    fi
+  fi
   # Git LFS locks: no new commit may change a path someone else has locked.
   if [ $# -gt 0 ] && [ "$newsha" != "$ZERO" ]; then
     hits=$(git --literal-pathspecs -c core.quotePath=false log --format= --name-only --no-renames "$newsha" --not --all -- "$@" | sort -u)
@@ -126,6 +158,26 @@ while read -r oldsha newsha ref; do
     *) continue ;;
   esac
 done
+if [ -n "$BIG" ]; then
+  limit=$(human "$FORGEHUB_HOOK_MAX_FILE_BYTES")
+  files=$(printf '%s' "$BIG" | sort -t "$TAB" -k2 -u)
+  printf '%s\\n' "$files" | while IFS="$TAB" read -r size path; do
+    printf "%s is %s, over this server's %s limit for files outside Git LFS.\\n" "$path" "$(human "$size")" "$limit" >&2
+  done
+  if [ "$(printf '%s\\n' "$files" | wc -l)" -gt 1 ]; then it=them; else it=it; fi
+  printf "Move %s into Git LFS in the commits you haven't pushed, then push again:\\n" "$it" >&2
+  # One pattern per file: its extension, or the path itself when it has none.
+  include=$(printf '%s\\n' "$files" | while IFS="$TAB" read -r size path; do
+    base=\${path##*/}
+    case "$base" in
+      ?*.*) printf '*.%s\\n' "\${base##*.}" ;;
+      *) printf '%s\\n' "$path" ;;
+    esac
+  done | sort -u | paste -sd, -)
+  printf '  git lfs migrate import --include="%s"\\n' "$include" >&2
+  printf '  git push\\n' >&2
+  printf 'git lfs migrate import adds the patterns to .gitattributes, so later files like these go to Git LFS too. It needs git-lfs: https://git-lfs.com\\n' >&2
+fi
 exit $rc
 `;
 
