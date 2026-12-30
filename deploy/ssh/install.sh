@@ -60,6 +60,7 @@ chmod 0644 /etc/forgehub/ssh.conf
 
 install -m 0755 -o root -g root "$here/forgehub-authorized-keys" /usr/local/sbin/forgehub-authorized-keys
 install -m 0755 -o root -g root "$here/forgehub-shell" /usr/local/sbin/forgehub-shell
+install -m 0755 -o root -g root "$here/doctor.sh" /usr/local/sbin/forgehub-ssh-doctor
 
 # SELinux (#290): sshd runs the helper, and the helper's ssh, in sshd's own domain,
 # which may not connect to ForgeHub's port; the lookup then fails and every key gets
@@ -137,4 +138,6 @@ Host side is ready. Now configure ForgeHub (e.g. in .env):
 then restart ForgeHub. Test from another machine:
 
   forge clone $user@<this-host>:<owner>/<repo>.git
+
+Host-side trouble? sudo /usr/local/sbin/forgehub-ssh-doctor
 OUT
