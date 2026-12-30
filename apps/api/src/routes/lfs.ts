@@ -9,7 +9,7 @@ import { heldLfsSize } from "../lfs/pointers.js";
 import { formatBytes, lfsEnabled, lfsLimitsFor } from "../lfs/settings.js";
 import { ownerLfsBytes, repoLfsUsage } from "../lfs/usage.js";
 import { claimLfsObject } from "../lfs/sweep.js";
-import { linkLfsObject, lfsQuotaRefusals } from "../lfs/store.js";
+import { linkLfsObject, lfsCapRefusals } from "../lfs/store.js";
 import { LFS_LINK_SECONDS, lfsLinkFromHeader, signLfsLink, type LfsLink, type LfsLinkAction } from "../lfs/links.js";
 import { lfsMayRead, lfsUploadRefusal, type LfsActor } from "../lfs/access.js";
 import { lfsSshActor, lfsSshSignInFromHeader } from "../lfs/ssh.js";
@@ -166,12 +166,12 @@ export async function lfsRoutes(app: FastifyInstance) {
       return { oid, size, held: await heldLfsSize(repo.id, oid) };
     };
     const checked = await Promise.all(objects.map(check));
-    // The uploads this batch would add to the owner's storage, in the order asked.
+    // The uploads this batch would add to the repository's and owner's storage, in the order asked.
     const refusals =
       operation === "upload"
-        ? await lfsQuotaRefusals(
+        ? await lfsCapRefusals(
             repo,
-            limits.quotaBytes,
+            limits,
             checked.flatMap((c) =>
               "held" in c && c.held !== c.size && c.size <= limits.maxObjectBytes ? [{ oid: c.oid, size: c.size }] : [],
             ),
@@ -216,12 +216,12 @@ export async function lfsRoutes(app: FastifyInstance) {
     // The link was signed for someone who could write; they may not any more.
     const refused = await lfsUploadRefusal(repo, linkActor(link));
     if (refused) return sendError(reply, 403, refused);
-    const { maxObjectBytes, quotaBytes } = lfsLimitsFor(repo);
-    if (link.size > maxObjectBytes) {
-      return sendError(reply, 413, `This server's limit is ${formatBytes(maxObjectBytes)} per file.`);
+    const limits = lfsLimitsFor(repo);
+    if (link.size > limits.maxObjectBytes) {
+      return sendError(reply, 413, `This server's limit is ${formatBytes(limits.maxObjectBytes)} per file.`);
     }
     // Checked again here: another push may have used the room since the batch.
-    const overCap = (await lfsQuotaRefusals(repo, quotaBytes, [{ oid: link.oid, size: link.size }])).get(link.oid);
+    const overCap = (await lfsCapRefusals(repo, limits, [{ oid: link.oid, size: link.size }])).get(link.oid);
     if (overCap) return sendError(reply, 507, overCap);
     // git-lfs always sends the length, as S3 requires of an upload; with it the
     // HTTP parser itself stops a body at that many bytes.
@@ -282,7 +282,7 @@ export async function lfsRoutes(app: FastifyInstance) {
     return reply.send("{}");
   });
 
-  // What the repository stores in Git LFS, and its owner against their cap: for its settings page.
+  // What the repository stores in Git LFS against its cap, and its owner against theirs: for its settings page.
   app.get<{ Params: { handle: string; name: string } }>(
     "/repos/:handle/:name/lfs",
     { preHandler: [app.authenticate] },
@@ -296,7 +296,7 @@ export async function lfsRoutes(app: FastifyInstance) {
       const [usage, ownerBytes] = await Promise.all([repoLfsUsage(repo.id), ownerLfsBytes(repo)]);
       return {
         enabled: lfsEnabled(),
-        repo: usage,
+        repo: { ...usage, quotaBytes: limits.repoQuotaBytes },
         owner: { bytes: ownerBytes, quotaBytes: limits.quotaBytes },
         maxObjectBytes: limits.maxObjectBytes,
       };

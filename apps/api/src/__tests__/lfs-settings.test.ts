@@ -1,20 +1,36 @@
 import { describe, it, expect } from "vitest";
-import { DEFAULT_MAX_OBJECT_BYTES, checkLfsSettings, formatBytes, lfsEnabled, lfsLimitsFor, maxFileBytesOutsideLfs } from "../lfs/settings.js";
+import { DEFAULT_REPO_QUOTA_BYTES, checkLfsSettings, formatBytes, lfsEnabled, lfsLimitsFor, maxFileBytesOutsideLfs } from "../lfs/settings.js";
 import { pusherEnv } from "../git-push-shared.js";
 import { signLfsLink, verifyLfsLink } from "../lfs/links.js";
 
 const owner = { ownerId: "alice", orgId: null };
 
 describe("LFS settings", () => {
-  it("is on, with a 2 GiB limit and no cap, unless the server says otherwise", () => {
+  it("is on, with 12 GiB per repository, files up to that, and no owner cap, unless the server says otherwise", () => {
     expect(lfsEnabled({})).toBe(true);
     expect(lfsEnabled({ FORGEHUB_LFS: "" })).toBe(true);
     expect(lfsEnabled({ FORGEHUB_LFS: " OFF " })).toBe(false);
-    expect(lfsLimitsFor(owner, {})).toEqual({ maxObjectBytes: DEFAULT_MAX_OBJECT_BYTES, quotaBytes: null });
-    expect(DEFAULT_MAX_OBJECT_BYTES).toBe(2 * 1024 ** 3);
+    expect(DEFAULT_REPO_QUOTA_BYTES).toBe(12 * 1024 ** 3);
+    expect(lfsLimitsFor(owner, {})).toEqual({
+      maxObjectBytes: DEFAULT_REPO_QUOTA_BYTES,
+      repoQuotaBytes: DEFAULT_REPO_QUOTA_BYTES,
+      quotaBytes: null,
+    });
     expect(
       lfsLimitsFor(owner, { FORGEHUB_LFS_MAX_OBJECT_BYTES: "1048576", FORGEHUB_LFS_QUOTA_BYTES: "1073741824" }),
-    ).toEqual({ maxObjectBytes: 1048576, quotaBytes: 1073741824 });
+    ).toEqual({ maxObjectBytes: 1048576, repoQuotaBytes: DEFAULT_REPO_QUOTA_BYTES, quotaBytes: 1073741824 });
+  });
+
+  // #349: a file as large as a repository may hold can be stored, unless the server sets a lower per-file limit.
+  it("lets the per-file limit follow the repository cap", () => {
+    expect(lfsLimitsFor(owner, { FORGEHUB_LFS_REPO_QUOTA_BYTES: "1073741824" })).toEqual({
+      maxObjectBytes: 1073741824,
+      repoQuotaBytes: 1073741824,
+      quotaBytes: null,
+    });
+    expect(
+      lfsLimitsFor(owner, { FORGEHUB_LFS_REPO_QUOTA_BYTES: "1073741824", FORGEHUB_LFS_MAX_OBJECT_BYTES: "1048576" }),
+    ).toMatchObject({ maxObjectBytes: 1048576, repoQuotaBytes: 1073741824 });
   });
 
   it("stops the server on a setting it can't read", () => {
@@ -22,6 +38,11 @@ describe("LFS settings", () => {
     for (const bad of ["0", "-5", "2GB", "1e9", "1.5"]) {
       expect(() => checkLfsSettings({ FORGEHUB_LFS_MAX_OBJECT_BYTES: bad }), bad).toThrow("FORGEHUB_LFS_MAX_OBJECT_BYTES");
       expect(() => checkLfsSettings({ FORGEHUB_LFS_QUOTA_BYTES: bad }), bad).toThrow("FORGEHUB_LFS_QUOTA_BYTES");
+      // Checked even when the per-file limit is set and so doesn't fall back to it.
+      expect(
+        () => checkLfsSettings({ FORGEHUB_LFS_REPO_QUOTA_BYTES: bad, FORGEHUB_LFS_MAX_OBJECT_BYTES: "1048576" }),
+        bad,
+      ).toThrow("FORGEHUB_LFS_REPO_QUOTA_BYTES");
     }
     expect(() => checkLfsSettings({})).not.toThrow();
   });
@@ -50,6 +71,7 @@ describe("LFS settings", () => {
 
   it("writes limits the way a person reads them", () => {
     expect(formatBytes(2 * 1024 ** 3)).toBe("2 GiB");
+    expect(formatBytes(12 * 1024 ** 3)).toBe("12 GiB");
     expect(formatBytes(1536 * 1024 ** 2)).toBe("1.5 GiB");
     expect(formatBytes(500 * 1024 ** 2)).toBe("500 MiB");
     expect(formatBytes(57344)).toBe("56 KiB");

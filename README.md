@@ -383,9 +383,14 @@ Repositories can keep large files (models, PSDs, audio) in [Git LFS](https://git
 - **Imported from GitHub**, a repository brings its LFS objects too (#341):
   - **What:** after its history, every object a pointer on any branch names is fetched through GitHub's LFS batch API, with the person's token, or the server's for a public repository. Each one is checked like an upload before it is stored.
   - **When something fails:** a download that fails or stalls fails the import, and Retry fetches only what's still missing.
-  - **What can't come over:** files over the per-file limit or the owner's cap, and files GitHub doesn't have, leave the repository's admins a note naming them instead.
+  - **What can't come over:** files over the per-file limit or either storage cap, and files GitHub doesn't have, leave the repository's admins a note naming them instead.
 - **Forks** link their parent's objects instead of copying them, when they're made and again whenever they sync, so a fork's LFS files work at once and take no space.
-- **Storage caps.** `FORGEHUB_LFS_QUOTA_BYTES` caps what each owner (a person, or an organization for its repositories) stores across their repositories; unset, there is no cap. Each object counts once per owner, however many of their repositories hold it, and a fork's inherited objects count for the parent's owner, not the fork's. The batch answers an upload that would go over with a per-object `507` that says how much is used, and the upload itself is checked again. Repository settings show the numbers under Git LFS.
+- **Storage caps.** Two caps apply together, and an upload is refused by whichever it would go over first:
+  - **Each repository:** `FORGEHUB_LFS_REPO_QUOTA_BYTES`, 12 GiB by default (#349).
+  - **Each owner** (a person, or an organization for its repositories), across their repositories: `FORGEHUB_LFS_QUOTA_BYTES`. Unset, there is no owner cap. Each object counts once per owner, however many of their repositories hold it.
+  - **Forks:** a fork's inherited objects count for the parent repository and its owner, not the fork.
+  - **Refusals:** the batch answers an upload that would go over with a per-object `507` that names the cap and how much of it is used, and the upload itself is checked again. Web uploads (#344) and GitHub imports follow both caps too.
+  - **Settings page:** repository settings show both under Git LFS.
 - **Cleanup.** Deleting a repository drops its links. An hourly sweep (and one at boot) marks objects no repository links, and removes them, bytes and row, once they have stayed unlinked for a day; an upload of a marked object clears its mark first. Unfinished uploads older than a day go too.
 - **Locks.** `git lfs lock <path>`, or Lock file on the file's page, holds a file for one person on every branch until they unlock it, so two people never edit the same binary at once. It works the same over an SSH remote: the upload sign-in `git-lfs-authenticate` gives covers locking. Until then the server refuses anyone else's change to it: a push whose new commits change it (the pre-receive hook, beside branch protection, because the client only warns unless `lfs.locksverify` is set), a web edit, or an applied suggestion. Merging a pull request isn't checked, as its commits were checked when they were pushed. Anyone who can push can lock; the holder unlocks, and a repository admin can unlock anyone's (`git lfs unlock --force`, or Settings → Git LFS, which lists the locks). The website uses `GET`/`POST /repos/:handle/:name/lfs/locks` and `DELETE /repos/:handle/:name/lfs/locks/:id`.
 - **Large files outside Git LFS** (#350). A push whose new commits add a file over 100 MiB (GitHub's hard limit) that isn't in Git LFS is refused by the pre-receive hook, over HTTPS and SSH alike:
@@ -393,7 +398,7 @@ Repositories can keep large files (models, PSDs, audio) in [Git LFS](https://git
   - **Web commits:** a web upload or edit is held to the same limit, unless `.gitattributes` sends the file to Git LFS (#344).
   - **The setting:** `FORGEHUB_MAX_FILE_BYTES_OUTSIDE_LFS` sets the limit, or `off` turns it off; with Git LFS turned off there is none.
   - **Server info:** `/server/info` reports it as `maxFileBytesOutsideLfs`.
-- **Settings.** `FORGEHUB_LFS` (`on` by default, or `off`), `FORGEHUB_LFS_MAX_OBJECT_BYTES` (2 GiB by default, as on GitHub's free plan) and `FORGEHUB_LFS_QUOTA_BYTES` (no cap by default); see `.env.example`.
+- **Settings.** `FORGEHUB_LFS` (`on` by default, or `off`), `FORGEHUB_LFS_REPO_QUOTA_BYTES` (12 GiB by default), `FORGEHUB_LFS_MAX_OBJECT_BYTES` (by default the repository cap, so a single file may fill a repository) and `FORGEHUB_LFS_QUOTA_BYTES` (no cap by default); see `.env.example`.
 - **Behind a proxy**, the `/git/` location needs what the bundled nginx files give it: no request size limit (`client_max_body_size 0`), no request or response buffering, and the client's `Host` passed through (object links are built from `PUBLIC_URL`, or from the address the request came in on).
 
 Not yet: LFS files in downloaded archives (zip, tar), which hold pointers.

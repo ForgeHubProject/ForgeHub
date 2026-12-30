@@ -107,6 +107,16 @@ vi.mock("../prisma.js", () => ({
         if (!H.objects.has(where.oid)) H.objects.set(where.oid, create);
         return H.objects.get(where.oid);
       }),
+      // What a repository stores, for its cap (#349): the objects it links.
+      aggregate: vi.fn(async ({ where }: any) => {
+        const repoId = where?.repos?.some?.repoId;
+        let size = 0n;
+        for (const key of H.links) {
+          const [linkRepo, oid] = key.split(":");
+          if (linkRepo === repoId) size += BigInt(H.objects.get(oid!)?.size ?? 0);
+        }
+        return { _sum: { size } };
+      }),
       // The upload claims the object before writing (#337): clears any orphan mark.
       updateMany: vi.fn(async () => ({ count: 0 })),
     },
@@ -119,6 +129,12 @@ vi.mock("../prisma.js", () => ({
         const { repoId, oid } = where.repoId_oid;
         return H.links.has(`${repoId}:${oid}`) ? { object: { size: H.objects.get(oid)!.size } } : null;
       }),
+      findMany: vi.fn(async ({ where }: any) =>
+        [...H.links]
+          .map((key) => key.split(":"))
+          .filter(([linkRepo, oid]) => linkRepo === where.repoId && where.oid.in.includes(oid))
+          .map(([, oid]) => ({ oid })),
+      ),
     },
   },
 }));

@@ -58,6 +58,16 @@ vi.mock("../prisma.js", () => ({
         if (!H.objects.has(where.oid)) H.objects.set(where.oid, create);
         return H.objects.get(where.oid);
       }),
+      // What a repository stores, for its cap (#349): the objects it links.
+      aggregate: vi.fn(async ({ where }: any) => {
+        const repoId = where?.repos?.some?.repoId;
+        let size = 0n;
+        for (const key of H.links) {
+          const [linkRepo, oid] = key.split(":");
+          if (linkRepo === repoId) size += BigInt(H.objects.get(oid!)?.size ?? 0);
+        }
+        return { _sum: { size } };
+      }),
     },
     repoLfsObject: {
       upsert: vi.fn(async ({ where }: any) => {
@@ -68,6 +78,12 @@ vi.mock("../prisma.js", () => ({
         const { repoId, oid } = where.repoId_oid;
         return H.links.has(`${repoId}:${oid}`) ? { object: { size: H.objects.get(oid)!.size } } : null;
       }),
+      findMany: vi.fn(async ({ where }: any) =>
+        [...H.links]
+          .map((key) => key.split(":"))
+          .filter(([linkRepo, oid]) => linkRepo === where.repoId && where.oid.in.includes(oid))
+          .map(([, oid]) => ({ oid })),
+      ),
     },
   },
 }));
@@ -85,6 +101,7 @@ vi.mock("../branch-protection.js", () => ({ syncProtectionConfig: vi.fn().mockRe
 import type { FastifyInstance } from "fastify";
 import { createTestServer } from "./helpers/server.js";
 import { createBareRepo, lfsObjectPath } from "../git-storage.js";
+import { formatBytes } from "../lfs/settings.js";
 
 describe.skipIf(!HAVE_GIT_LFS)("Git LFS with the real git-lfs client", () => {
   let app: FastifyInstance;
@@ -220,6 +237,36 @@ describe.skipIf(!HAVE_GIT_LFS)("Git LFS with the real git-lfs client", () => {
       expect(pushed.code, `push:\n${pushed.stderr}`).toBe(0);
     } finally {
       delete process.env["FORGEHUB_MAX_FILE_BYTES_OUTSIDE_LFS"];
+    }
+  }, 60000);
+
+  // #349: a push that would take the repository past its cap is refused, and
+  // git-lfs shows the person why; with room, the same push goes through.
+  it("refuses a push over the repository's cap with its usage and cap, and takes it once there's room", async () => {
+    const clone = await tempDir("fh-lfs-cap-");
+    expect((await git(["clone", "-q", remote, clone])).code).toBe(0);
+    const scan = randomBytes(64 * 1024);
+    await writeFile(join(clone, "scan.glb"), scan);
+    await git(["add", "scan.glb"], clone);
+    await git(["commit", "-q", "-m", "Add the scan"], clone);
+
+    let used = 0;
+    for (const key of H.links) used += Number(H.objects.get(key.split(":")[1]!)!.size);
+    process.env["FORGEHUB_LFS_REPO_QUOTA_BYTES"] = String(used + 32 * 1024);
+    try {
+      const refused = await git(["push", "origin", "main"], clone);
+      expect(refused.code).not.toBe(0);
+      expect(refused.stderr).toContain("This would take the repository's Git LFS storage over its limit of");
+      expect(refused.stderr).toContain(`(${formatBytes(used)} used)`);
+      const oid = createHash("sha256").update(scan).digest("hex");
+      expect(H.links.has(`r-art:${oid}`)).toBe(false);
+
+      process.env["FORGEHUB_LFS_REPO_QUOTA_BYTES"] = String(used + 64 * 1024);
+      const pushed = await git(["push", "origin", "main"], clone);
+      expect(pushed.code, `push:\n${pushed.stderr}`).toBe(0);
+      expect(H.links.has(`r-art:${oid}`)).toBe(true);
+    } finally {
+      delete process.env["FORGEHUB_LFS_REPO_QUOTA_BYTES"];
     }
   }, 60000);
 });

@@ -20,7 +20,7 @@ vi.mock("../prisma.js", () => ({
       aggregate: vi.fn(async () => ({ _sum: { size: null } })),
       findMany: vi.fn(async () => []),
     },
-    repoLfsObject: { upsert: vi.fn(async () => ({})) },
+    repoLfsObject: { upsert: vi.fn(async () => ({})), findMany: vi.fn(async () => []) },
   },
 }));
 vi.mock("../git-push-shared.js", async (importOriginal) => ({
@@ -145,6 +145,8 @@ describe("POST /contents with Git LFS (#344)", () => {
     delete process.env["FORGEHUB_LFS_MAX_OBJECT_BYTES"];
     delete process.env["FORGEHUB_LFS_QUOTA_BYTES"];
     delete process.env["FORGEHUB_MAX_FILE_BYTES_OUTSIDE_LFS"];
+    delete process.env["FORGEHUB_LFS_REPO_QUOTA_BYTES"];
+    vi.mocked(prisma.lfsObject.aggregate).mockImplementation((async () => ({ _sum: { size: null } })) as never);
   });
 
   it("stores the upload as an LFS object linked to the repository, and commits its pointer", async () => {
@@ -164,10 +166,13 @@ describe("POST /contents with Git LFS (#344)", () => {
     delete process.env["FORGEHUB_LFS_MAX_OBJECT_BYTES"];
 
     process.env["FORGEHUB_LFS_QUOTA_BYTES"] = String(50_000);
-    vi.mocked(prisma.lfsObject.aggregate).mockResolvedValueOnce({ _sum: { size: BigInt(30_000) } } as never);
+    // The owner stores 30 000 bytes; this repository, nothing.
+    vi.mocked(prisma.lfsObject.aggregate).mockImplementation((async ({ where }: any) => ({
+      _sum: { size: where?.repos?.some?.repoId ? null : BigInt(30_000) },
+    })) as never);
     const capped = await upload("art/capped.psd", Buffer.concat([PSD, Buffer.from("capped")]));
     expect(capped.statusCode).toBe(507);
-    expect(capped.json().error).toContain("over its limit of 48.8 KiB (29.3 KiB used)");
+    expect(capped.json().error).toContain("the repository owner's Git LFS storage over its limit of 48.8 KiB (29.3 KiB used)");
     expect(await show("main", "art/poster.psd")).toContain("oid sha256:");
     await expect(show("main", "art/capped.psd")).rejects.toThrow();
   });
@@ -188,6 +193,20 @@ describe("POST /contents with Git LFS (#344)", () => {
     const tracked = await upload("art/also.psd", PSD);
     expect(tracked.statusCode).toBe(201);
     expect(tracked.json().lfs).toEqual(["art/also.psd"]);
+  });
+
+  it("refuses a file over the repository's cap with 507 (#349)", async () => {
+    process.env["FORGEHUB_LFS_REPO_QUOTA_BYTES"] = String(50_000);
+    // This repository stores 30 000 bytes; the owner has no cap.
+    vi.mocked(prisma.lfsObject.aggregate).mockImplementation((async ({ where }: any) => ({
+      _sum: { size: where?.repos?.some?.repoId ? BigInt(30_000) : null },
+    })) as never);
+    const capped = await upload("art/repo-capped.psd", Buffer.concat([PSD, Buffer.from("repo")]));
+    expect(capped.statusCode).toBe(507);
+    expect(capped.json().error).toBe(
+      "'art/repo-capped.psd': This would take the repository's Git LFS storage over its limit of 48.8 KiB (29.3 KiB used).",
+    );
+    await expect(show("main", "art/repo-capped.psd")).rejects.toThrow();
   });
 
   it("commits the file as it is with LFS turned off", async () => {

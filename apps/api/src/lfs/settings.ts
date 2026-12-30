@@ -4,8 +4,11 @@
  *   FORGEHUB_LFS                    "on" (the default) or "off". Off, every LFS
  *                                   request is refused, and a push that carries
  *                                   LFS files fails at its LFS step.
+ *   FORGEHUB_LFS_REPO_QUOTA_BYTES   the most one repository may store, in bytes.
+ *                                   12 GiB by default (#349).
  *   FORGEHUB_LFS_MAX_OBJECT_BYTES   the largest file anyone may store, in bytes.
- *                                   2 GiB by default, as on GitHub's free plan.
+ *                                   By default the repository cap, so a file
+ *                                   that fits in a repository may be stored.
  *   FORGEHUB_LFS_QUOTA_BYTES        the most each owner (a person or an
  *                                   organization) may store in all their
  *                                   repositories, in bytes. Unset, no cap.
@@ -17,12 +20,15 @@
  *                                   turned off there is none either, since
  *                                   there'd be nowhere else to put the file.
  *
+ * A repository's cap and its owner's apply together: an upload is refused by
+ * whichever it would go over first.
+ *
  * All are read on every request, so a test can change them; buildServer checks
  * them once at boot so a typo stops the server instead of the first push.
  */
 
 const GiB = 1024 ** 3;
-export const DEFAULT_MAX_OBJECT_BYTES = 2 * GiB;
+export const DEFAULT_REPO_QUOTA_BYTES = 12 * GiB;
 
 export function lfsEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   const value = env["FORGEHUB_LFS"]?.trim().toLowerCase();
@@ -42,8 +48,12 @@ function bytesSetting(env: NodeJS.ProcessEnv, name: string): number | null {
   return bytes;
 }
 
+function serverRepoQuotaBytes(env: NodeJS.ProcessEnv): number {
+  return bytesSetting(env, "FORGEHUB_LFS_REPO_QUOTA_BYTES") ?? DEFAULT_REPO_QUOTA_BYTES;
+}
+
 function serverMaxObjectBytes(env: NodeJS.ProcessEnv): number {
-  return bytesSetting(env, "FORGEHUB_LFS_MAX_OBJECT_BYTES") ?? DEFAULT_MAX_OBJECT_BYTES;
+  return bytesSetting(env, "FORGEHUB_LFS_MAX_OBJECT_BYTES") ?? serverRepoQuotaBytes(env);
 }
 
 export const DEFAULT_MAX_FILE_BYTES_OUTSIDE_LFS = 100 * 1024 ** 2;
@@ -71,6 +81,7 @@ export function maxFileBytesOutsideLfs(env: NodeJS.ProcessEnv = process.env): nu
 export function checkLfsSettings(env: NodeJS.ProcessEnv = process.env): void {
   lfsEnabled(env);
   maxFileBytesOutsideLfs(env);
+  serverRepoQuotaBytes(env);
   serverMaxObjectBytes(env);
   bytesSetting(env, "FORGEHUB_LFS_QUOTA_BYTES");
 }
@@ -78,6 +89,8 @@ export function checkLfsSettings(env: NodeJS.ProcessEnv = process.env): void {
 export type LfsLimits = {
   /** The largest file the owner may store. */
   maxObjectBytes: number;
+  /** The most one of the owner's repositories may store. */
+  repoQuotaBytes: number;
   /** The most the owner may store in all, or null for no cap. */
   quotaBytes: number | null;
 };
@@ -91,7 +104,11 @@ export function lfsLimitsFor(
   _owner: { ownerId: string; orgId?: string | null },
   env: NodeJS.ProcessEnv = process.env,
 ): LfsLimits {
-  return { maxObjectBytes: serverMaxObjectBytes(env), quotaBytes: bytesSetting(env, "FORGEHUB_LFS_QUOTA_BYTES") };
+  return {
+    maxObjectBytes: serverMaxObjectBytes(env),
+    repoQuotaBytes: serverRepoQuotaBytes(env),
+    quotaBytes: bytesSetting(env, "FORGEHUB_LFS_QUOTA_BYTES"),
+  };
 }
 
 /** "2 GiB", "500 MiB", "12 KiB", "300 bytes": a limit as the client shows it. */
