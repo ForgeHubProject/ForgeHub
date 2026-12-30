@@ -1,10 +1,12 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { getFileDiffMeta, type FileDiffMeta } from "../../api";
+import { ForgeEmbedFrame, readForgeHandoff } from "./ForgeEmbed";
 import {
   TIER_LABELS,
   assessBrowserTier,
   browserDownloadLabel,
   buildMismatch,
+  forgeEmbedCommand,
   forgeCommand,
   resolveTierPreference,
   setGlobalTierPreference,
@@ -306,13 +308,21 @@ export function BrowserComputeGate({ meta, onCompute }: { meta: FileDiffMeta; on
  * bytes leave ForgeHub — the blobs are already in the user's clone.
  */
 export function LocalHandoffPanel({ meta }: { meta: FileDiffMeta }) {
+  // forge hands this page its loopback address in the URL fragment when the
+  // person ran the command with --embed (#357): show the framed diff instead
+  // of the command. The fragment is per-URL, so a plain visit to the same
+  // diff still sees the command.
+  const handoff = useMemo(() => readForgeHandoff(), []);
+  if (handoff) {
+    return <ForgeEmbedFrame handoff={handoff} />;
+  }
   return (
     <div className="px-4 py-3">
       <BuildMismatchBanner meta={meta} />
       <p className="text-fh-sm text-fh-fg-muted">
         Render this diff on your machine — run in your clone (nothing downloads from ForgeHub):
       </p>
-      <CopyableCommand command={forgeCommand(meta)} />
+      <CopyableCommand command={forgeEmbedCommand(meta)} />
     </div>
   );
 }
