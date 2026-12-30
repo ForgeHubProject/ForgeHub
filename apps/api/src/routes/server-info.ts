@@ -90,6 +90,14 @@ export async function serverInfoRoutes(app: FastifyInstance) {
       registration: registrationMode(),
       // Whether "Link GitHub account" is on (#320), so the settings menu can hide it.
       githubLink: oauthConfig() !== null,
+      // Whether the server's GitHub token (FORGEHUB_GITHUB_TOKEN) is configured.
+      // Presence-only: the /server/info endpoint is public (no auth). The flag
+      // indicates the env var is set to a non-empty trimmed value. The actual token
+      // is never exposed — it is only sent to GitHub's API for server-side imports, and
+      // git's environment strips it so a fetch never offers it (withoutGithubToken in
+      // github-import.ts). If /server/info were ever made auth-protected, this flag
+      // would still be safe because its purpose is token-presence-only.
+      githubTokenConfigured: !!(process.env["FORGEHUB_GITHUB_TOKEN"]?.trim()),
       // The largest file a push may put in git itself rather than Git LFS (#350),
       // null for no limit: forge decides what's large by the same number.
       maxFileBytesOutsideLfs: maxFileBytesOutsideLfs(),
