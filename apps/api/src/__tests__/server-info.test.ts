@@ -149,6 +149,50 @@ describe("GET /server/info", () => {
     expect(res.statusCode).toBe(200);
   });
 
+  it("reports githubTokenConfigured: false when env var is unset", async () => {
+    const info = async () => (await app.inject({ method: "GET", url: "/server/info" })).json().githubTokenConfigured;
+    expect(await info()).toBe(false);
+  });
+
+  it("reports githubTokenConfigured: false when env var is empty", async () => {
+    process.env["FORGEHUB_GITHUB_TOKEN"] = "";
+    const info = async () => (await app.inject({ method: "GET", url: "/server/info" })).json().githubTokenConfigured;
+    expect(await info()).toBe(false);
+    vi.unstubAllEnvs();
+  });
+
+  it("reports githubTokenConfigured: false when env var is whitespace-only", async () => {
+    process.env["FORGEHUB_GITHUB_TOKEN"] = "   ";
+    const info = async () => (await app.inject({ method: "GET", url: "/server/info" })).json().githubTokenConfigured;
+    expect(await info()).toBe(false);
+    vi.unstubAllEnvs();
+  });
+
+  it("reports githubTokenConfigured: true when env var is set", async () => {
+    process.env["FORGEHUB_GITHUB_TOKEN"] = "ghp_faketoken12345abcdef";
+    const info = async () => (await app.inject({ method: "GET", url: "/server/info" })).json().githubTokenConfigured;
+    expect(await info()).toBe(true);
+    vi.unstubAllEnvs();
+  });
+
+  it("never includes the token value in the response", async () => {
+    process.env["FORGEHUB_GITHUB_TOKEN"] = "ghp_faketoken12345abcdef";
+    const res = await app.inject({ method: "GET", url: "/server/info" });
+    const body = res.json();
+    // The response must not contain the raw token or any prefix of it as a value.
+    expect(body).not.toHaveProperty("githubToken");
+    // No string property value should match or start with the token string.
+    const stringValues = Object.values(body).filter((v) => typeof v === "string");
+    expect(stringValues).not.toContain("ghp_faketoken12345abcdef");
+    // No key whose name starts with "githubTokenConfigured" should be a non-boolean value.
+    // githubTokenConfigured is boolean and is expected to be present.
+    const nonBooleanTokenKeys = Object.entries(body).filter(
+      ([k, v]) => typeof k === "string" && k.startsWith("githubTokenConfigured") && v !== true && v !== false,
+    );
+    expect(nonBooleanTokenKeys).toEqual([]);
+    vi.unstubAllEnvs();
+  });
+
   // Behind the host's sshd on 22 (deploy/ssh/install.sh), clients meet that
   // sshd's host keys, not ForgeHub's: showing ForgeHub's would make every
   // careful user see a mismatch.
