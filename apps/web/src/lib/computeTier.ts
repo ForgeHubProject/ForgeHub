@@ -212,6 +212,19 @@ export function forgeCommand(meta: Pick<FileDiffMeta, "path" | "baseSha" | "head
   return forgeDiffCommand(meta.path, meta.baseSha, meta.headSha);
 }
 
+/**
+ * Same, with the diff shown on THIS ForgeHub page instead of forge's own tab
+ * (#357): forge's `--embed` takes the page address, opens it with forge's
+ * loopback URL in the fragment, and lets only this origin frame it. forge
+ * 1.2 and later take the flag; on an older forge the command fails with an
+ * unknown-flag error, so the copy stays behind the same version note the
+ * panel already makes (BuildMismatchBanner covers the handler, not forge).
+ */
+export function forgeEmbedCommand(meta: Pick<FileDiffMeta, "path" | "baseSha" | "headSha">): string {
+  const page = `${window.location.origin}${window.location.pathname}`;
+  return `${forgeCommand(meta)} --embed ${shellPath(page)}`;
+}
+
 /** A path as a POSIX shell reads it: quoted only when it needs it, so the common case stays clean. */
 function shellPath(path: string): string {
   return /[\s"'\\$`]/.test(path) ? `"${path.replace(/(["\\$`])/g, "\\$1")}"` : path;
