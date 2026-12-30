@@ -1,6 +1,7 @@
 /**
- * Repository settings → Git LFS (#305): what the repository stores, what its
- * owner stores against their cap, and the largest file allowed.
+ * Repository settings → Git LFS (#305): what the repository stores against its
+ * own cap (#349), what its owner stores against theirs, and the largest file
+ * allowed.
  */
 import { describe, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -50,6 +51,26 @@ describe("Git LFS settings", () => {
     expect(html).not.toContain("progressbar");
     expect(html).toContain("2 files (1.5 KB) came with the fork");
     expect(html).toContain("Git LFS is turned off on this server");
+  });
+
+  it("shows the repository's own storage against its cap, without what the fork brought (#349)", () => {
+    const GB = 1024 * MB;
+    const html = render(
+      storage({ repo: { objects: 30, bytes: 4 * GB, inheritedObjects: 3, inheritedBytes: 1 * GB, quotaBytes: 12 * GB } }),
+    );
+    expect(html).toContain("3.0 GB</span> of 12 GB used by this repository");
+    expect(html).toMatch(/aria-label="This repository's Git LFS storage used" aria-valuenow="25"/);
+    expect(html).toContain("don't count toward this repository's limit or the storage below");
+    expect(html).not.toContain("to this repository are refused");
+
+    const full = render(storage({ repo: { objects: 9, bytes: 12 * GB, inheritedObjects: 0, inheritedBytes: 0, quotaBytes: 12 * GB } }));
+    expect(full).toContain("Full: pushes that add LFS files to this repository are refused");
+  });
+
+  it("shows no repository cap when the server doesn't send one", () => {
+    const html = render(storage());
+    expect(html).not.toContain("used by this repository");
+    expect(html.match(/role="progressbar"/g)).toHaveLength(1);
   });
 
   it("says so when a repository has nothing in LFS", () => {

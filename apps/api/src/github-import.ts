@@ -416,7 +416,7 @@ export async function runGithubImport(
     await prisma.repo.update({
       where: { id: repo.id },
       // Files a retry can't bring (over a limit, missing on GitHub) are a note, not a failure.
-      data: { importStatus: null, importError: null, importNotice: describeLfsMisses(lfs, ["over-limit", "over-cap", "not-on-github"]) },
+      data: { importStatus: null, importError: null, importNotice: describeLfsMisses(lfs, ["over-limit", "over-repo-cap", "over-cap", "not-on-github"]) },
     });
     // The first refs count as a push: ingestion, formats, activity, webhooks, CI.
     await runPostReceiveEffects(app, repo, actorId, bareRepoPathFromKey(repo.storageKey), new Map());

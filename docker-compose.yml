@@ -60,6 +60,7 @@ services:
       FHR_WASM_TIMEOUT_MS: "${FHR_WASM_TIMEOUT_MS:-}"
       # Git LFS (#305): on (default) | off, and the largest file in bytes.
       FORGEHUB_LFS: "${FORGEHUB_LFS:-}"
+      FORGEHUB_LFS_REPO_QUOTA_BYTES: "${FORGEHUB_LFS_REPO_QUOTA_BYTES:-}"
       FORGEHUB_LFS_MAX_OBJECT_BYTES: "${FORGEHUB_LFS_MAX_OBJECT_BYTES:-}"
       FORGEHUB_LFS_QUOTA_BYTES: "${FORGEHUB_LFS_QUOTA_BYTES:-}"
     ports:

@@ -6,7 +6,7 @@ import { bareRepoPathFromKey, LfsContentMismatch, writeLfsObject } from "../git-
 import { readLfsPointers } from "./files.js";
 import { heldLfsSize } from "./pointers.js";
 import { formatBytes, lfsEnabled, lfsLimitsFor } from "./settings.js";
-import { overQuota } from "./usage.js";
+import { overLfsCaps } from "./usage.js";
 import { claimLfsObject } from "./sweep.js";
 import { linkLfsObject } from "./store.js";
 
@@ -32,11 +32,12 @@ export type LfsImportMiss = {
   /** Where the repository has it (the first path it's seen at). */
   path: string;
   /**
-   * over-limit: larger than this server's per-file limit. over-cap: would take
-   * the owner over their storage cap. not-on-github: GitHub has no such object.
-   * failed: the fetch failed or was cut short; a retry may bring it.
+   * over-limit: larger than this server's per-file limit. over-repo-cap: would
+   * take the repository over its storage cap. over-cap: would take the owner
+   * over their storage cap. not-on-github: GitHub has no such object. failed:
+   * the fetch failed or was cut short; a retry may bring it.
    */
-  reason: "over-limit" | "over-cap" | "not-on-github" | "failed";
+  reason: "over-limit" | "over-repo-cap" | "over-cap" | "not-on-github" | "failed";
 };
 
 export type LfsImportOutcome = {
@@ -49,6 +50,9 @@ export type LfsImportOutcome = {
   missed: LfsImportMiss[];
   /** The limits as they were applied, for the person's message. */
   maxObjectBytes: number;
+  repoQuotaBytes: number;
+  /** What the repository stored before the import fetched anything; null when nothing was checked. */
+  repoUsedBytes: number | null;
   quotaBytes: number | null;
   usedBytes: number | null;
 };
@@ -124,14 +128,24 @@ export async function importLfsObjects(
   opts: LfsImportOptions = {},
 ): Promise<LfsImportOutcome> {
   const owner = await prisma.repo.findUnique({ where: { id: repo.id }, select: { ownerId: true, orgId: true } });
-  const { maxObjectBytes, quotaBytes } = lfsLimitsFor(owner ?? { ownerId: "" });
-  const outcome: LfsImportOutcome = { objects: 0, fetched: 0, held: 0, missed: [], maxObjectBytes, quotaBytes, usedBytes: null };
+  const { maxObjectBytes, repoQuotaBytes, quotaBytes } = lfsLimitsFor(owner ?? { ownerId: "" });
+  const outcome: LfsImportOutcome = {
+    objects: 0,
+    fetched: 0,
+    held: 0,
+    missed: [],
+    maxObjectBytes,
+    repoQuotaBytes,
+    repoUsedBytes: null,
+    quotaBytes,
+    usedBytes: null,
+  };
   if (!lfsEnabled() || !owner) return outcome;
 
   const pointers = await lfsPointersInRepo(repo.storageKey);
   outcome.objects = pointers.length;
 
-  // What's here already (a retry), what's too large, and what the owner's cap leaves room for.
+  // What's here already (a retry), what's too large, and what the repository's and owner's caps leave room for.
   const wanted: typeof pointers = [];
   for (const p of pointers) {
     if ((await heldLfsSize(repo.id, p.oid)) === p.size) outcome.held++;
@@ -139,11 +153,19 @@ export async function importLfsObjects(
     else wanted.push(p);
   }
   let toFetch = wanted;
-  if (quotaBytes !== null && wanted.length > 0) {
-    const { used, over } = await overQuota(owner, quotaBytes, wanted);
-    outcome.usedBytes = used;
+  if (wanted.length > 0) {
+    const { repoUsed, ownerUsed, over } = await overLfsCaps(
+      { id: repo.id, ...owner },
+      { repoQuotaBytes, ownerQuotaBytes: quotaBytes },
+      wanted,
+    );
+    outcome.repoUsedBytes = repoUsed;
+    if (quotaBytes !== null) outcome.usedBytes = ownerUsed;
     toFetch = wanted.filter((p) => !over.has(p.oid));
-    for (const p of wanted) if (over.has(p.oid)) outcome.missed.push({ ...p, reason: "over-cap" });
+    for (const p of wanted) {
+      const cap = over.get(p.oid);
+      if (cap) outcome.missed.push({ ...p, reason: cap === "repo" ? "over-repo-cap" : "over-cap" });
+    }
   }
   if (toFetch.length === 0) return outcome;
 
@@ -241,6 +263,10 @@ export function describeLfsMisses(outcome: LfsImportOutcome, reasons: LfsImportM
   const n = (list: LfsImportMiss[]) => (list.length === 1 ? "1 is" : `${list.length} are`);
   const overLimit = of("over-limit");
   if (overLimit.length) parts.push(`${n(overLimit)} over this server's limit of ${formatBytes(outcome.maxObjectBytes)} per file (${paths(overLimit)})`);
+  const overRepoCap = of("over-repo-cap");
+  if (overRepoCap.length) {
+    parts.push(`${n(overRepoCap)} more than the repository's Git LFS storage limit of ${formatBytes(outcome.repoQuotaBytes)} leaves room for (${formatBytes(outcome.repoUsedBytes ?? 0)} used; ${paths(overRepoCap)})`);
+  }
   const overCap = of("over-cap");
   if (overCap.length && outcome.quotaBytes !== null) {
     parts.push(`${n(overCap)} more than the owner's Git LFS storage limit of ${formatBytes(outcome.quotaBytes)} leaves room for (${formatBytes(outcome.usedBytes ?? 0)} used; ${paths(overCap)})`);

@@ -33,7 +33,7 @@ import type { FastifyInstance } from "fastify";
 import { prisma } from "../prisma.js";
 import { createTestServer, authHeader } from "./helpers/server.js";
 import { createBareRepo, lfsObjectPath, writeLfsObject } from "../git-storage.js";
-import { inheritLfsObjects, overQuota, ownerLfsBytes, repoLfsUsage } from "../lfs/usage.js";
+import { inheritLfsObjects, overLfsCaps, ownerLfsBytes, repoLfsUsage, repoOwnLfsBytes } from "../lfs/usage.js";
 import { LFS_SWEEP_GRACE_MS, claimLfsObject, sweepLfsObjects } from "../lfs/sweep.js";
 
 const LFS = "application/vnd.git-lfs+json";
@@ -87,6 +87,8 @@ beforeEach(async () => {
   await rm(join(T.dir, "git"), { recursive: true, force: true });
   await rm(join(T.dir, "git-lfs"), { recursive: true, force: true });
   delete process.env["FORGEHUB_LFS_QUOTA_BYTES"];
+  delete process.env["FORGEHUB_LFS_REPO_QUOTA_BYTES"];
+  delete process.env["FORGEHUB_LFS_MAX_OBJECT_BYTES"];
 
   const repo = async (name: string, data: Record<string, unknown> = {}) => {
     await createBareRepo(`${name}.git`);
@@ -126,10 +128,14 @@ describe("an owner's Git LFS storage", () => {
   it("finds the uploads that would go over a cap, in order, counting nothing twice", async () => {
     const O5 = blob("5", 200);
     const O6 = blob("6", 200);
-    const { used, over } = await overQuota(alicePersonal(), 1800, [O5, O6, O1, O5].map(({ oid, size }) => ({ oid, size })));
-    expect(used).toBe(1500);
+    const { ownerUsed, over } = await overLfsCaps(
+      { id: ids.tools, ...alicePersonal() },
+      { repoQuotaBytes: 10_000, ownerQuotaBytes: 1800 },
+      [O5, O6, O1, O5].map(({ oid, size }) => ({ oid, size })),
+    );
+    expect(ownerUsed).toBe(1500);
     // O5 fits (1700); O6 would make 1900; O1 is already stored; O5 again costs nothing more.
-    expect([...over]).toEqual([O6.oid]);
+    expect([...over]).toEqual([[O6.oid, "owner"]]);
   });
 
   it("tells a repository what it holds, and how much of that came with the fork", async () => {
@@ -188,6 +194,102 @@ describe("the cap on uploads", () => {
     // alice personally: 1500 + 300 is over; the studio: 300 + 300 isn't.
     expect((await batch("alice/tools", "upload", [O8], alice)).json().objects[0].error.code).toBe(507);
     expect((await batch("studio/game", "upload", [O8], alice)).json().objects[0].actions.upload).toBeDefined();
+  });
+});
+
+describe("a repository's own cap (#349)", () => {
+  it("counts what the repository links, and not what it inherited as a fork", async () => {
+    expect(await repoOwnLfsBytes(ids.art)).toBe(1500);
+    expect(await repoOwnLfsBytes(ids.tools)).toBe(1000);
+    expect(await repoOwnLfsBytes(ids.fork)).toBe(0);
+    await link(ids.fork, O4);
+    expect(await repoOwnLfsBytes(ids.fork)).toBe(200);
+  });
+
+  it("charges nothing more for an object the repository links already, nor twice for one asked twice", async () => {
+    const O5 = blob("5", 200);
+    // tools holds O1 (1000) and is exactly full.
+    const full = await overLfsCaps({ id: ids.tools, ...alicePersonal() }, { repoQuotaBytes: 1000, ownerQuotaBytes: null }, [O1]);
+    expect(full).toEqual({ repoUsed: 1000, ownerUsed: 0, over: new Map() });
+    const room = await overLfsCaps(
+      { id: ids.tools, ...alicePersonal() },
+      { repoQuotaBytes: 1200, ownerQuotaBytes: null },
+      [O5, O5, O1].map(({ oid, size }) => ({ oid, size })),
+    );
+    expect(room.over).toEqual(new Map());
+  });
+
+  it("refuses, object by object, what would take the repository over it, with its usage and cap", async () => {
+    process.env["FORGEHUB_LFS_REPO_QUOTA_BYTES"] = "2048";
+    const O8 = blob("8", 300);
+    const O9 = blob("9", 400);
+    const res = await batch("alice/art", "upload", [O8, O9], alice);
+    expect(res.statusCode).toBe(200);
+    const [fits, over] = res.json().objects;
+    expect(fits.actions.upload).toBeDefined();
+    // art holds 1500: O8 makes 1800, O9 would make 2200.
+    expect(over.error).toEqual({
+      code: 507,
+      message: "This would take the repository's Git LFS storage over its limit of 2 KiB (1.5 KiB used).",
+    });
+    expect((await put(fits.actions.upload.href, fits.actions.upload.header.Authorization, O8)).statusCode).toBe(200);
+    expect(await repoOwnLfsBytes(ids.art)).toBe(1800);
+  });
+
+  it("is each repository's own: another of the owner's repositories has room", async () => {
+    process.env["FORGEHUB_LFS_REPO_QUOTA_BYTES"] = "1800";
+    const O9 = blob("9", 400);
+    // art: 1500 + 400 is over; tools: 1000 + 400 isn't.
+    expect((await batch("alice/art", "upload", [O9], alice)).json().objects[0].error.code).toBe(507);
+    expect((await batch("alice/tools", "upload", [O9], alice)).json().objects[0].actions.upload).toBeDefined();
+  });
+
+  it("counts a fork's inherited objects for the repository it was forked from", async () => {
+    process.env["FORGEHUB_LFS_REPO_QUOTA_BYTES"] = "1000";
+    // bob's fork inherited 1500 bytes and stores none of its own, so it has room; art, already past 1000, doesn't.
+    expect((await batch("bob/art", "upload", [O4], bob)).json().objects[0].actions.upload).toBeDefined();
+    expect((await batch("alice/art", "upload", [O4], alice)).json().objects[0].error.code).toBe(507);
+  });
+
+  it("refuses by whichever cap an upload would go over first", async () => {
+    const O8 = blob("8", 300);
+    // tools holds 1000 and alice 1500 in all.
+    process.env["FORGEHUB_LFS_REPO_QUOTA_BYTES"] = "1200";
+    process.env["FORGEHUB_LFS_QUOTA_BYTES"] = "4096";
+    expect((await batch("alice/tools", "upload", [O8], alice)).json().objects[0].error.message).toMatch(/^This would take the repository's/);
+    process.env["FORGEHUB_LFS_REPO_QUOTA_BYTES"] = "4096";
+    process.env["FORGEHUB_LFS_QUOTA_BYTES"] = "1700";
+    expect((await batch("alice/tools", "upload", [O8], alice)).json().objects[0].error.message).toMatch(
+      /^This would take the repository owner's/,
+    );
+    // What one cap turns away takes no room in the other. The 400-byte file would
+    // fit alice's 1900 but not tools' 1350, so it's refused, and O8 after it still
+    // fits both; counted against alice anyway, it would have pushed O8 over.
+    process.env["FORGEHUB_LFS_REPO_QUOTA_BYTES"] = "1350";
+    process.env["FORGEHUB_LFS_QUOTA_BYTES"] = "1900";
+    const [big, small] = (await batch("alice/tools", "upload", [blob("b", 400), O8], alice)).json().objects;
+    expect(big.error.message).toMatch(/^This would take the repository's/);
+    expect(small.actions.upload).toBeDefined();
+  });
+
+  it("checks again when the bytes arrive, in case another push used the room", async () => {
+    process.env["FORGEHUB_LFS_REPO_QUOTA_BYTES"] = "2048";
+    const O8 = blob("8", 300);
+    const answer = (await batch("alice/art", "upload", [O8], alice)).json().objects[0];
+    await link(ids.art, blob("x", 400)); // another push to art, meanwhile
+    const late = await put(answer.actions.upload.href, answer.actions.upload.header.Authorization, O8);
+    expect(late.statusCode).toBe(507);
+    expect(late.json().message).toBe("This would take the repository's Git LFS storage over its limit of 2 KiB (1.9 KiB used).");
+    expect(existsSync(lfsObjectPath(O8.oid))).toBe(false);
+  });
+
+  it("sets the per-file limit too, unless the server sets that apart", async () => {
+    process.env["FORGEHUB_LFS_REPO_QUOTA_BYTES"] = "2048";
+    const huge = blob("h", 3000);
+    expect((await batch("alice/tools", "upload", [huge], alice)).json().objects[0].error).toEqual({
+      code: 422,
+      message: "2.9 KiB is over this server's limit of 2 KiB per file.",
+    });
   });
 });
 
@@ -297,9 +399,9 @@ describe("the settings page's numbers", () => {
     expect(res.statusCode).toBe(200);
     expect(res.json()).toEqual({
       enabled: true,
-      repo: { objects: 2, bytes: 1500, inheritedObjects: 0, inheritedBytes: 0 },
+      repo: { objects: 2, bytes: 1500, inheritedObjects: 0, inheritedBytes: 0, quotaBytes: 12 * 1024 ** 3 },
       owner: { bytes: 1500, quotaBytes: 1073741824 },
-      maxObjectBytes: 2 * 1024 ** 3,
+      maxObjectBytes: 12 * 1024 ** 3,
     });
     const forkView = await app.inject({ method: "GET", url: "/repos/bob/art/lfs", headers: { authorization: bob } });
     expect(forkView.json()).toMatchObject({ repo: { inheritedBytes: 1500 }, owner: { bytes: 0, quotaBytes: 1073741824 } });
