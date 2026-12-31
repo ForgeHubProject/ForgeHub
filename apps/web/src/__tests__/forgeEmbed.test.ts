@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { readForgeHandoff } from "../views/diffViewers/ForgeEmbed";
+import { handoffFor, readForgeHandoff } from "../views/diffViewers/ForgeEmbed";
 import { forgeEmbedCommand } from "../lib/computeTier";
 
 // The suite runs in node: stand in for the two window pieces the command
@@ -37,16 +37,37 @@ describe("readForgeHandoff (#357)", () => {
 });
 
 describe("forgeEmbedCommand", () => {
-  it("appends --embed with this page's address, after the file", () => {
+  // forge reads every word after "--" as a path, so --embed has to come before
+  // it: after the file, forge took "--embed" and the address for two more files
+  // and refused the command ("needs exactly one file to render").
+  it("puts --embed and this page's address right after --web, before the revisions and the --", () => {
     const cmd = forgeEmbedCommand({ path: "model.glb", baseSha: "a".repeat(40), headSha: "b".repeat(40) });
-    // Full SHAs are abbreviated to 12 (abbreviateRev).
-    expect(cmd).toMatch(/^forge diff --web a{12}\.\.b{12} -- model\.glb --embed /);
-    expect(cmd).toContain("https://forgehub.example/alice/art/blob/main/model.glb");
+    expect(cmd).toBe(
+      `forge diff --web --embed https://forgehub.example/alice/art/blob/main/model.glb ${"a".repeat(12)}..${"b".repeat(12)} -- model.glb`,
+    );
   });
 
-  it("builds on forge show for a root commit", () => {
-    const cmd = forgeEmbedCommand({ path: "m.fake", baseSha: null, headSha: "c".repeat(40) });
-    expect(cmd).toMatch(/^forge show --web /);
-    expect(cmd).toContain("--embed");
+  it("builds on forge show for a root commit, in the same order", () => {
+    expect(forgeEmbedCommand({ path: "m.fake", baseSha: null, headSha: "c".repeat(40) }, "https://forgehub.example/a/b/commits/c")).toBe(
+      `forge show --web --embed https://forgehub.example/a/b/commits/c ${"c".repeat(12)} -- m.fake`,
+    );
+  });
+
+  it("quotes a page address the shell would split", () => {
+    expect(forgeEmbedCommand({ path: "m.glb", baseSha: "a", headSha: "b" }, "https://forgehub.example/a/my repo/pulls/1/files")).toBe(
+      'forge diff --web --embed "https://forgehub.example/a/my repo/pulls/1/files" a..b -- m.glb',
+    );
+  });
+});
+
+describe("handoffFor (#357)", () => {
+  const handoff = { forgeUrl: "http://127.0.0.1:1234/tok/", path: "art/model.glb" };
+  // forge's page shows one file: only that file's card shows it.
+  it("is the handoff only for the file forge names", () => {
+    expect(handoffFor(handoff, "art/model.glb")).toBe(true);
+    expect(handoffFor(handoff, "art/other.glb")).toBe(false);
+    expect(handoffFor(handoff, "model.glb")).toBe(false);
+    expect(handoffFor(handoff, null)).toBe(false);
+    expect(handoffFor(null, "art/model.glb")).toBe(false);
   });
 });

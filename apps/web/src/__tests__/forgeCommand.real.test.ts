@@ -13,11 +13,11 @@
  * handler is involved, and the machine's own ~/.forge is never touched.
  */
 import { spawn, execFileSync, type ChildProcess } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { forgeCommand } from "../lib/computeTier";
+import { forgeCommand, forgeEmbedCommand } from "../lib/computeTier";
 
 const FORGE_BIN = process.env.FORGE_BIN;
 
@@ -67,7 +67,8 @@ describe.skipIf(!FORGE_BIN || process.platform === "win32")("Tier L command agai
     // calls are no-ops, so the command runs exactly as the panel shows it.
     symlinkSync(resolve(FORGE_BIN!), join(bin, "forge"));
     for (const opener of ["xdg-open", "open"]) {
-      writeFileSync(join(bin, opener), "#!/bin/sh\nexit 0\n");
+      // Records what forge asked the browser to open: --embed's ForgeHub page.
+      writeFileSync(join(bin, opener), `#!/bin/sh\necho "$1" >> "${join(root, "opened")}"\n`);
       chmodSync(join(bin, opener), 0o755);
     }
 
@@ -188,5 +189,45 @@ describe.skipIf(!FORGE_BIN || process.platform === "win32")("Tier L command agai
     const command = forgeCommand({ path: "model.fake", baseSha: null, headSha: shas[0] });
     expect(command).toMatch(/^forge show --web /);
     expect(await serve(command)).toEqual({ base: null, head: "base model\n" });
+  }, 30_000);
+
+  // #357: the panel's command with --embed, run as given. forge opens the
+  // ForgeHub page with its own page in the fragment, and that page serves the
+  // two revisions. forge before 1.2 has no --embed: skipped there.
+  it("opens the ForgeHub page with forge's page in the fragment, for --embed", async (ctx) => {
+    const help = execFileSync("sh", ["-c", "forge diff --help"], { cwd: repo, env, encoding: "utf8" });
+    if (!help.includes("--embed")) return ctx.skip();
+    const page = "https://forgehub.example/alice/art/commits/abc";
+    const opened = join(root, "opened");
+    rmSync(opened, { force: true });
+    const command = forgeEmbedCommand({ path: "model.fake", baseSha: shas[0], headSha: shas[1] }, page);
+    const child = spawn("sh", ["-c", command], { cwd: repo, env, stdio: ["ignore", "pipe", "pipe"] });
+    running.add(child);
+    let out = "";
+    child.stderr.on("data", (d) => (out += d));
+    try {
+      const url = await new Promise<string>((resolve, reject) => {
+        const timer = setInterval(() => {
+          if (existsSync(opened)) {
+            clearInterval(timer);
+            resolve(readFileSync(opened, "utf8").trim());
+          }
+        }, 50);
+        child.on("exit", (code) => {
+          clearInterval(timer);
+          reject(new Error(`forge exited ${code}:\n${out}`));
+        });
+      });
+      expect(url.startsWith(`${page}#forge=`)).toBe(true);
+      const fragment = new URLSearchParams(url.slice(url.indexOf("#") + 1));
+      expect(fragment.get("path")).toBe("model.fake");
+      const forgePage = fragment.get("forge")!;
+      expect(forgePage).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/[A-Za-z0-9_-]+\/$/);
+      const blob = async (side: string) => (await fetch(new URL(`blob/${side}`, forgePage))).text();
+      expect({ base: await blob("base"), head: await blob("head") }).toEqual({ base: "base model\n", head: "head model\n" });
+    } finally {
+      child.kill();
+      running.delete(child);
+    }
   }, 30_000);
 });

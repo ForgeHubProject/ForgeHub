@@ -20,7 +20,7 @@ export type ForgeHandoff = {
 };
 
 /** Reads `#forge=<url>&path=<file>` from the current location. Null when absent or malformed. */
-export function readForgeHandoff(search: string = window.location.hash): ForgeHandoff | null {
+export function readForgeHandoff(search: string = currentHash()): ForgeHandoff | null {
   if (!search.startsWith("#")) return null;
   const params = new URLSearchParams(search.slice(1));
   const forgeUrl = params.get("forge");
@@ -41,6 +41,31 @@ export function readForgeHandoff(search: string = window.location.hash): ForgeHa
   return { forgeUrl, path };
 }
 
+/** The location's fragment, "" where there is no window (server rendering, tests). */
+function currentHash(): string {
+  return typeof window === "undefined" ? "" : window.location.hash;
+}
+
+/**
+ * The handoff in the current location, kept up to date: forge may open this
+ * page in a tab that already shows it, which changes only the fragment.
+ */
+export function useForgeHandoff(): ForgeHandoff | null {
+  const [handoff, setHandoff] = useState(() => readForgeHandoff());
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onHashChange = () => setHandoff(readForgeHandoff());
+    window.addEventListener("hashchange", onHashChange);
+    return () => window.removeEventListener("hashchange", onHashChange);
+  }, []);
+  return handoff;
+}
+
+/** Whether the handoff is for this file: forge names the one file its page shows. */
+export function handoffFor(handoff: ForgeHandoff | null, path: string | null | undefined): handoff is ForgeHandoff {
+  return handoff !== null && !!path && handoff.path === path;
+}
+
 /**
  * Frames forge's page and listens for its one message:
  * `{type: "forge-diff", state: "ready" | "failed", detail}` from the framed
@@ -50,6 +75,12 @@ export function ForgeEmbedFrame({ handoff }: { handoff: ForgeHandoff }) {
   const [state, setState] = useState<"waiting" | "ready" | "failed">("waiting");
   const [detail, setDetail] = useState("");
   const frame = useRef<HTMLIFrameElement>(null);
+  const panel = useRef<HTMLDivElement>(null);
+
+  // forge opened this page for this file: bring it into view.
+  useEffect(() => {
+    panel.current?.scrollIntoView?.({ block: "start" });
+  }, [handoff.forgeUrl]);
 
   useEffect(() => {
     const forgeOrigin = new URL(handoff.forgeUrl).origin;
@@ -68,7 +99,7 @@ export function ForgeEmbedFrame({ handoff }: { handoff: ForgeHandoff }) {
   }, [handoff.forgeUrl]);
 
   return (
-    <div className="px-4 py-3">
+    <div ref={panel} className="px-4 py-3">
       <p className="text-fh-sm text-fh-fg-muted">
         Computed locally by <span className="font-mono">forge</span> on your machine — ForgeHub received none of it.
         {handoff.path && (
@@ -80,8 +111,12 @@ export function ForgeEmbedFrame({ handoff }: { handoff: ForgeHandoff }) {
       </p>
       {state === "waiting" && (
         <p className="text-fh-sm text-fh-fg-subtle mt-2">
-          Waiting for forge's page… if nothing appears, your browser may refuse a local page inside an HTTPS one — use
-          the tab forge opened instead.
+          Waiting for forge's page… If nothing appears, your browser may be asking whether this site may reach apps on
+          your device, or may refuse a local page inside an HTTPS one (Safari does).{" "}
+          <a href={handoff.forgeUrl} target="_blank" rel="noopener noreferrer" className="text-fh-accent-fg hover:underline">
+            Open forge's page in its own tab
+          </a>
+          .
         </p>
       )}
       {state === "failed" && (
@@ -89,13 +124,21 @@ export function ForgeEmbedFrame({ handoff }: { handoff: ForgeHandoff }) {
           forge reported a problem{detail ? `: ${detail}` : "."} Close this and run the command again.
         </p>
       )}
-      {/* sandbox: forge's page runs scripts only; no same-origin, forms or popups.
-          allow-scripts is required for it to report ready. */}
+      {/* sandbox: forge's page runs its scripts in its own origin, and nothing
+          else (no forms, popups or top navigation). allow-same-origin keeps that
+          origin: without it the page is "null", so its own module imports and
+          fetches become cross-origin and fail, and its ready message comes from
+          "null" and is ignored. It grants nothing here, because forge's origin
+          (127.0.0.1:<port>) is not this one.
+          allow: Chrome asks before a public page frames a loopback one (Local
+          Network Access); the frame has to be allowed to ask, under the current
+          policy name and the older one. */}
       <iframe
         ref={frame}
         title="forge diff, computed locally"
         src={handoff.forgeUrl}
-        sandbox="allow-scripts"
+        sandbox="allow-scripts allow-same-origin"
+        allow="loopback-network; local-network-access"
         className="mt-2 h-[32rem] w-full rounded-md border border-fh-border bg-fh-surface"
       />
     </div>
