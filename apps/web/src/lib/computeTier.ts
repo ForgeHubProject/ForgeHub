@@ -181,8 +181,8 @@ export function buildMismatch(meta: FileDiffMeta): BuildMismatch | null {
  * slicing anything else produces a DIFFERENT ref (a "claude/hub-66" that either
  * errors or, worse, resolves), so any other revision is emitted verbatim.
  */
-export function forgeDiffCommand(path: string, baseSha: string, headSha: string): string {
-  return `forge diff --web ${abbreviateRev(baseSha)}..${abbreviateRev(headSha)} -- ${shellPath(path)}`;
+export function forgeDiffCommand(path: string, baseSha: string, headSha: string, embed?: string): string {
+  return `forge diff --web${embedFlag(embed)} ${abbreviateRev(baseSha)}..${abbreviateRev(headSha)} -- ${shellPath(path)}`;
 }
 
 /**
@@ -190,8 +190,16 @@ export function forgeDiffCommand(path: string, baseSha: string, headSha: string)
  * file, compared with its first parent, and with nothing for a root commit
  * (forge 1.1 and later). Same argument order and quoting as forgeDiffCommand.
  */
-export function forgeShowCommand(path: string, sha: string): string {
-  return `forge show --web ${abbreviateRev(sha)} -- ${shellPath(path)}`;
+export function forgeShowCommand(path: string, sha: string, embed?: string): string {
+  return `forge show --web${embedFlag(embed)} ${abbreviateRev(sha)} -- ${shellPath(path)}`;
+}
+
+/**
+ * `--embed <page>`, right after `--web`: a flag has to come before `--`, after
+ * which forge reads every word as a path.
+ */
+function embedFlag(embed: string | undefined): string {
+  return embed ? ` --embed ${shellPath(embed)}` : "";
 }
 
 /**
@@ -207,9 +215,9 @@ export function forgeShowCommand(path: string, sha: string): string {
  * revision against the working tree, which is a different diff. `forge show`
  * compares a root commit with nothing, so every file in it reads as new.
  */
-export function forgeCommand(meta: Pick<FileDiffMeta, "path" | "baseSha" | "headSha">): string {
-  if (!meta.baseSha) return forgeShowCommand(meta.path, meta.headSha);
-  return forgeDiffCommand(meta.path, meta.baseSha, meta.headSha);
+export function forgeCommand(meta: Pick<FileDiffMeta, "path" | "baseSha" | "headSha">, embed?: string): string {
+  if (!meta.baseSha) return forgeShowCommand(meta.path, meta.headSha, embed);
+  return forgeDiffCommand(meta.path, meta.baseSha, meta.headSha, embed);
 }
 
 /**
@@ -220,9 +228,11 @@ export function forgeCommand(meta: Pick<FileDiffMeta, "path" | "baseSha" | "head
  * unknown-flag error, so the copy stays behind the same version note the
  * panel already makes (BuildMismatchBanner covers the handler, not forge).
  */
-export function forgeEmbedCommand(meta: Pick<FileDiffMeta, "path" | "baseSha" | "headSha">): string {
-  const page = `${window.location.origin}${window.location.pathname}`;
-  return `${forgeCommand(meta)} --embed ${shellPath(page)}`;
+export function forgeEmbedCommand(
+  meta: Pick<FileDiffMeta, "path" | "baseSha" | "headSha">,
+  page: string = `${window.location.origin}${window.location.pathname}`,
+): string {
+  return forgeCommand(meta, page);
 }
 
 /** A path as a POSIX shell reads it: quoted only when it needs it, so the common case stays clean. */

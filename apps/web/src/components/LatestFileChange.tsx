@@ -33,7 +33,7 @@ export function LatestFileChange({ token, handle, repoName, repoBase, gitRef, pa
   }, [token, handle, repoName, gitRef, path]);
 
   const filename = path.split("/").pop() ?? path;
-  const [tier, changeTier] = useComputeTier(extensionForFilename(filename));
+  const [tier, changeTier] = useComputeTier(extensionForFilename(filename), path);
   // The pill's metadata only once it is engaged, as on a pull request.
   const [pillEngaged, setPillEngaged] = useState(false);
   const meta = useFileDiffMeta(

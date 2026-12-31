@@ -5,6 +5,7 @@ import type { FileDiff, PRFileEntry } from "../../../types";
 import type { RepoRef } from "../../../lib/autolink";
 import { resolveFileDiffViewer, extensionForFilename } from "../../../views/fileDiffViewerRegistry";
 import { ComputeTierPill, useComputeTier, useFileDiffMeta } from "../../../views/diffViewers/computeTierUi";
+import { handoffFor, useForgeHandoff } from "../../../views/diffViewers/ForgeEmbed";
 import { needsFileDiffMeta } from "../../../lib/computeTier";
 import { useSemanticExtensions } from "../../../lib/fhrFormats";
 import { Badge, Skeleton, cx } from "../../../ui";
@@ -69,7 +70,9 @@ export function PRFileRow({
   // Open from the start on a PR of modest size, or when a file carries review
   // conversation — unless the viewer already ticked it Viewed (a viewed file
   // starts collapsed, GitHub-style).
-  const [expanded, setExpanded] = useState((autoOpen || threads.length > 0) && !file.viewed);
+  // forge opened this page with its diff of this file (#357): open it to show that.
+  const forgeHere = handoffFor(useForgeHandoff(), file.path);
+  const [expanded, setExpanded] = useState(forgeHere || ((autoOpen || threads.length > 0) && !file.viewed));
   const cardRef = useRef<HTMLDivElement>(null);
   const nearScreen = useNearScreen(cardRef, expanded);
   const [diff, setDiff] = useState<FileDiff | null>(null);
@@ -84,7 +87,7 @@ export function PRFileRow({
   // the viewer renders it; both share one cached metadata fetch (#66 P4).
   // The pill's metadata is fetched only once the pill is engaged — a PR full of
   // semantic assets must not spawn a request per collapsed row on page load.
-  const [tier, changeTier] = useComputeTier(ext);
+  const [tier, changeTier] = useComputeTier(ext, file.path);
   const [pillEngaged, setPillEngaged] = useState(false);
   const meta = useFileDiffMeta(
     token,
@@ -129,7 +132,7 @@ export function PRFileRow({
 
   // An open card loads its diff right away when it carries review threads,
   // otherwise once it nears the screen.
-  if (expanded && !loaded && !diffLoading && (threads.length > 0 || nearScreen)) void loadDiff();
+  if (expanded && !loaded && !diffLoading && (threads.length > 0 || nearScreen || forgeHere)) void loadDiff();
 
   const displayPath =
     file.status === "renamed" && file.oldPath ? `${file.oldPath} → ${file.path}` : file.path;

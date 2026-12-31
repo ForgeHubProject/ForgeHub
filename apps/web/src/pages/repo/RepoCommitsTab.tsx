@@ -91,7 +91,7 @@ export function FileDiffCard({
   // handful of git spawns and fills a dropdown most viewers never open.
   const ext = extensionForFilename(filename);
   const isSemantic = semanticExtensions.has(ext);
-  const [tier, changeTier] = useComputeTier(ext);
+  const [tier, changeTier] = useComputeTier(ext, blobPath);
   const [pillEngaged, setPillEngaged] = useState(false);
   const meta = useFileDiffMeta(
     token,

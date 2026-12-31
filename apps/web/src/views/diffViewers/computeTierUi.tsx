@@ -1,13 +1,12 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { getFileDiffMeta, type FileDiffMeta } from "../../api";
-import { ForgeEmbedFrame, readForgeHandoff } from "./ForgeEmbed";
+import { ForgeEmbedFrame, handoffFor, useForgeHandoff } from "./ForgeEmbed";
 import {
   TIER_LABELS,
   assessBrowserTier,
   browserDownloadLabel,
   buildMismatch,
   forgeEmbedCommand,
-  forgeCommand,
   resolveTierPreference,
   setGlobalTierPreference,
   setTierPreference,
@@ -29,8 +28,17 @@ import { DropdownItem, DropdownLabel, DropdownMenu, DropdownSeparator, Tooltip, 
  * per-format choice on change. `allFormats` also sets the global default —
  * the pill's "use for all formats" action.
  */
-export function useComputeTier(ext: string): [ComputeTier, (t: ComputeTier, opts?: { allFormats?: boolean }) => void] {
+export function useComputeTier(
+  ext: string,
+  path?: string | null,
+): [ComputeTier, (t: ComputeTier, opts?: { allFormats?: boolean }) => void] {
   const [tier, setTier] = useState<ComputeTier>(() => resolveTierPreference(ext));
+  // forge opened this page with its diff of this file (#357): show it on Tier L,
+  // whatever the sticky preference, without changing the preference.
+  const forHere = handoffFor(useForgeHandoff(), path);
+  useEffect(() => {
+    if (forHere) setTier("local");
+  }, [forHere]);
   const change = useCallback(
     (t: ComputeTier, opts?: { allFormats?: boolean }) => {
       setTier(t);
@@ -309,11 +317,11 @@ export function BrowserComputeGate({ meta, onCompute }: { meta: FileDiffMeta; on
  */
 export function LocalHandoffPanel({ meta }: { meta: FileDiffMeta }) {
   // forge hands this page its loopback address in the URL fragment when the
-  // person ran the command with --embed (#357): show the framed diff instead
-  // of the command. The fragment is per-URL, so a plain visit to the same
-  // diff still sees the command.
-  const handoff = useMemo(() => readForgeHandoff(), []);
-  if (handoff) {
+  // person ran the command with --embed (#357): show the framed diff, for the
+  // one file forge's page shows, instead of the command. The fragment is
+  // per-URL, so a plain visit to the same diff still sees the command.
+  const handoff = useForgeHandoff();
+  if (handoffFor(handoff, meta.path)) {
     return <ForgeEmbedFrame handoff={handoff} />;
   }
   return (
@@ -438,11 +446,11 @@ export function OversizedFileCard({
   );
 }
 
-function OversizedHandoff({ meta }: { meta: FileDiffMeta }) {
+export function OversizedHandoff({ meta }: { meta: FileDiffMeta }) {
   return (
     <div className="mt-3">
       <p className="text-fh-sm text-fh-fg-muted">Render on your machine — nothing downloads from ForgeHub:</p>
-      <CopyableCommand command={forgeCommand(meta)} />
+      <CopyableCommand command={forgeEmbedCommand(meta)} />
     </div>
   );
 }
