@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { handoffFor, readForgeHandoff } from "../views/diffViewers/ForgeEmbed";
+import { handoffFor, handheldDevice, readForgeHandoff } from "../views/diffViewers/ForgeEmbed";
 import { forgeEmbedCommand } from "../lib/computeTier";
 
 // The suite runs in node: stand in for the two window pieces the command
@@ -69,5 +69,21 @@ describe("handoffFor (#357)", () => {
     expect(handoffFor(handoff, "model.glb")).toBe(false);
     expect(handoffFor(handoff, null)).toBe(false);
     expect(handoffFor(null, "art/model.glb")).toBe(false);
+  });
+});
+
+describe("handheldDevice (#357)", () => {
+  // A phone or tablet can't reach the machine's loopback server, so the
+  // embed stands down there. The breakpoint is the file trees' 768 px.
+  it("is false at tablet width and up, true below it", () => {
+    const wide = { matchMedia: (q: string) => ({ matches: q === "(min-width: 768px)" }) };
+    expect(handheldDevice(wide)).toBe(false);
+    const narrow = { matchMedia: () => ({ matches: false }) };
+    expect(handheldDevice(narrow)).toBe(true);
+  });
+
+  it("counts as desktop where there is nothing to measure", () => {
+    expect(handheldDevice({})).toBe(false);
+    expect(handheldDevice({ matchMedia: () => ({ matches: true }) })).toBe(false);
   });
 });
