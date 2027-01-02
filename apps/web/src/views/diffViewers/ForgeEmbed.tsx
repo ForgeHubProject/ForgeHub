@@ -9,6 +9,9 @@
  * model, the diff), and forge's page names only this origin in its CSP
  * (`frame-ancestors`) and in its `postMessage`. forge's own tab remains the
  * fallback when framing is blocked (Safari refuses loopback inside HTTPS).
+ * A phone or tablet gets no frame at all: forge's address is the loopback of
+ * the machine that ran the command, which such a device can't reach — it is
+ * told so, and pointed at the other tiers and that machine (#357).
  */
 import { useEffect, useRef, useState } from "react";
 
@@ -44,6 +47,28 @@ export function readForgeHandoff(search: string = currentHash()): ForgeHandoff |
 /** The location's fragment, "" where there is no window (server rendering, tests). */
 function currentHash(): string {
   return typeof window === "undefined" ? "" : window.location.hash;
+}
+
+/**
+ * Whether this viewer is on a phone or tablet — a device that cannot reach
+ * forge's loopback server, because 127.0.0.1 there is the device itself
+ * (#357). Tablet-and-up shares the desktop breakpoint the file trees use
+ * (`wideViewport`); nothing in a frame served from another machine's
+ * loopback can work below it, so the embed stands down and says where to go
+ * instead. Probed through the injectable `scope`, as browserWasmSupported is.
+ */
+export function handheldDevice(scope?: { matchMedia?: (q: string) => { matches: boolean } }): boolean {
+  const target =
+    scope && scope.matchMedia
+      ? scope
+      : typeof window !== "undefined"
+        ? window
+        : {};
+  try {
+    return target.matchMedia?.("(min-width: 768px)")?.matches === false;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -100,47 +125,60 @@ export function ForgeEmbedFrame({ handoff }: { handoff: ForgeHandoff }) {
 
   return (
     <div ref={panel} className="px-4 py-3">
-      <p className="text-fh-sm text-fh-fg-muted">
-        Computed locally by <span className="font-mono">forge</span> on your machine — ForgeHub received none of it.
-        {handoff.path && (
-          <>
-            {" "}
-            Showing <span className="font-mono">{handoff.path}</span>.
-          </>
-        )}
-      </p>
-      {state === "waiting" && (
-        <p className="text-fh-sm text-fh-fg-subtle mt-2">
-          Waiting for forge's page… If nothing appears, your browser may be asking whether this site may reach apps on
-          your device, or may refuse a local page inside an HTTPS one (Safari does).{" "}
+      {handheldDevice() ? (
+        <p className="text-fh-sm text-fh-fg-muted">
+          This diff was computed by <span className="font-mono">forge</span> on the machine that ran the command — a
+          phone or tablet can't reach it there. Open this page on that machine to see it here, ask it for{" "}
           <a href={handoff.forgeUrl} target="_blank" rel="noopener noreferrer" className="text-fh-accent-fg hover:underline">
-            Open forge's page in its own tab
+            forge's own page
           </a>
-          .
+          , or switch tiers with the pill on this card.
         </p>
+      ) : (
+        <>
+          <p className="text-fh-sm text-fh-fg-muted">
+            Computed locally by <span className="font-mono">forge</span> on your machine — ForgeHub received none of it.
+            {handoff.path && (
+              <>
+                {" "}
+                Showing <span className="font-mono">{handoff.path}</span>.
+              </>
+            )}
+          </p>
+          {state === "waiting" && (
+            <p className="text-fh-sm text-fh-fg-subtle mt-2">
+              Waiting for forge's page… If nothing appears, your browser may be asking whether this site may reach apps on
+              your device, or may refuse a local page inside an HTTPS one (Safari does).{" "}
+              <a href={handoff.forgeUrl} target="_blank" rel="noopener noreferrer" className="text-fh-accent-fg hover:underline">
+                Open forge's page in its own tab
+              </a>
+              .
+            </p>
+          )}
+          {state === "failed" && (
+            <p className="text-fh-sm text-fh-danger-fg mt-2">
+              forge reported a problem{detail ? `: ${detail}` : "."} Close this and run the command again.
+            </p>
+          )}
+          {/* sandbox: forge's page runs its scripts in its own origin, and nothing
+              else (no forms, popups or top navigation). allow-same-origin keeps that
+              origin: without it the page is "null", so its own module imports and
+              fetches become cross-origin and fail, and its ready message comes from
+              "null" and is ignored. It grants nothing here, because forge's origin
+              (127.0.0.1:<port>) is not this one.
+              allow: Chrome asks before a public page frames a loopback one (Local
+              Network Access); the frame has to be allowed to ask, under the current
+              policy name and the older one. */}
+          <iframe
+            ref={frame}
+            title="forge diff, computed locally"
+            src={handoff.forgeUrl}
+            sandbox="allow-scripts allow-same-origin"
+            allow="loopback-network; local-network-access"
+            className="mt-2 h-[32rem] w-full rounded-md border border-fh-border bg-fh-surface"
+          />
+        </>
       )}
-      {state === "failed" && (
-        <p className="text-fh-sm text-fh-danger-fg mt-2">
-          forge reported a problem{detail ? `: ${detail}` : "."} Close this and run the command again.
-        </p>
-      )}
-      {/* sandbox: forge's page runs its scripts in its own origin, and nothing
-          else (no forms, popups or top navigation). allow-same-origin keeps that
-          origin: without it the page is "null", so its own module imports and
-          fetches become cross-origin and fail, and its ready message comes from
-          "null" and is ignored. It grants nothing here, because forge's origin
-          (127.0.0.1:<port>) is not this one.
-          allow: Chrome asks before a public page frames a loopback one (Local
-          Network Access); the frame has to be allowed to ask, under the current
-          policy name and the older one. */}
-      <iframe
-        ref={frame}
-        title="forge diff, computed locally"
-        src={handoff.forgeUrl}
-        sandbox="allow-scripts allow-same-origin"
-        allow="loopback-network; local-network-access"
-        className="mt-2 h-[32rem] w-full rounded-md border border-fh-border bg-fh-surface"
-      />
     </div>
   );
 }

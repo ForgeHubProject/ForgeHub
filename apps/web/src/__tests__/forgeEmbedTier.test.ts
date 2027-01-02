@@ -13,19 +13,25 @@ vi.mock("react", async (importOriginal) => {
 
 import { mount, findByType, textOf } from "./helpers/reactHarness";
 import { CopyableCommand, LocalHandoffPanel, OversizedHandoff, useComputeTier } from "../views/diffViewers/computeTierUi";
-import { ForgeEmbedFrame } from "../views/diffViewers/ForgeEmbed";
+import { ForgeEmbedFrame, handheldDevice } from "../views/diffViewers/ForgeEmbed";
 import type { FileDiffMeta } from "../api";
 
 const FORGE = "http://127.0.0.1:41234/AbCdEfGhIjKlMnOp/";
 const hash = (path: string) => `#forge=${encodeURIComponent(FORGE)}&path=${encodeURIComponent(path)}`;
 
-function setLocation(h: string) {
+function setLocation(h: string, matchMedia?: (q: string) => { matches: boolean }) {
   (globalThis as Record<string, unknown>).window = {
     location: { origin: "https://forgehub.example", pathname: "/alice/art/commits/abc", hash: h },
     addEventListener: () => {},
     removeEventListener: () => {},
+    ...(matchMedia ? { matchMedia } : {}),
   };
 }
+
+/** A phone- or tablet-sized window: below the file trees' 768 px breakpoint. */
+const narrow = () => ({ matches: false });
+/** A desktop window: 768 px or wider. */
+const wide = (q: string) => ({ matches: q === "(min-width: 768px)" });
 
 const meta = (path: string): FileDiffMeta =>
   ({
@@ -89,5 +95,26 @@ describe("the card forge's diff is for", () => {
     expect(copy?.props.command).toBe(
       `forge diff --web --embed https://forgehub.example/alice/art/commits/abc ${"a".repeat(12)}..${"b".repeat(12)} -- scans/site.glb`,
     );
+  });
+
+  // On a phone or tablet nothing can load: forge's address is the loopback of
+  // the machine that ran the command, and 127.0.0.1 there is the device. The
+  // card says so instead of framing, and points at forge's page and the pill.
+  it("on a phone or tablet says why the frame can't be shown and where to go instead", async () => {
+    setLocation(hash("art/model.glb"), narrow);
+    expect(handheldDevice()).toBe(true);
+    const shown = await mount(ForgeEmbedFrame, { handoff: { forgeUrl: FORGE, path: "art/model.glb" } });
+    expect(findByType(shown.element, "iframe")).toBeNull();
+    const said = textOf(shown.element);
+    expect(said).toContain("phone or tablet");
+    expect(said).toContain("Open this page on that machine");
+    expect(said).toContain("forge's own page");
+    expect(said).toContain("switch tiers with the pill");
+
+    // Desktop still frames.
+    setLocation(hash("art/model.glb"), wide);
+    expect(handheldDevice()).toBe(false);
+    const framed = await mount(ForgeEmbedFrame, { handoff: { forgeUrl: FORGE, path: "art/model.glb" } });
+    expect(findByType(framed.element, "iframe")).not.toBeNull();
   });
 });
