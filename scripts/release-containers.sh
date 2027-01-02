@@ -19,11 +19,12 @@ set -euo pipefail
 BASE="${BASE:-1.1}"
 PLATFORMS="${PLATFORMS:-linux/amd64,linux/arm64}"
 REGISTRIES="${REGISTRIES:-docker.io/touficmajdalani/forgehub ghcr.io/forgehubproject/forgehub quay.io/forgehubproject/forgehub}"
-DRY_RUN=0 LOCAL=0
+DRY_RUN=0 LOCAL=0 PODMAN=0
 for a in "$@"; do
   case "$a" in
     --dry-run) DRY_RUN=1 ;;
     --local)   LOCAL=1 ;;   # build for this host only, load into local docker, no push
+    --podman)  PODMAN=1 ;;  # use podman instead of docker (builds per-platform then manifest)
     *) echo "unknown arg: $a" >&2; exit 1 ;;
   esac
 done
@@ -39,7 +40,13 @@ install_pkg() {
   elif need zypper;  then sudo zypper install -y "$@"
   else echo "no supported package manager to install: $*" >&2; exit 1; fi
 }
-need docker  || { echo "docker required" >&2; exit 1; }
+if (( PODMAN )); then
+  need podman || { echo "podman required" >&2; exit 1; }
+  ENGINE=podman
+else
+  need docker || { echo "docker required" >&2; exit 1; }
+  ENGINE=docker
+fi
 need curl || install_pkg curl
 need jq   || install_pkg jq
 docker buildx version >/dev/null 2>&1 || install_pkg docker-buildx
@@ -108,24 +115,91 @@ VARIANTS=(
   "mysql:-mysql:mysql://user:pass@localhost:3306/forgehub"
 )
 
-if (( ! DRY_RUN && ! LOCAL )); then
-  docker buildx inspect forgehub-release >/dev/null 2>&1 || docker buildx create --name forgehub-release --use >/dev/null
-  docker buildx use forgehub-release
-fi
+build_one() { # provider suffix url plat
+  local provider="$1" suffix="$2" url="$3" plat="$4" push="$5"
+  local reg arch_tag
+  arch_tag="${plat//\//-}"
+  if (( PODMAN )); then
+    if (( LOCAL )); then
+      if (( DRY_RUN )); then echo "    (dry-run) podman build ..."; return; fi
+      podman build --platform "$plat" --file Dockerfile \
+        --build-arg "DATABASE_PROVIDER=$provider" --build-arg "DATABASE_URL_BUILD=$url" \
+        --build-arg "BUILD_DATE=$BUILD_DATE" --build-arg "VCS_REF=$VCS_REF" --build-arg "VERSION=$VERSION" \
+        -t "forgehub:${provider}${suffix}-${arch_tag}" .
+    else
+      if (( DRY_RUN )); then
+        for reg in $REGISTRIES; do echo "    (dry-run) podman build --platform $plat -t $reg:${VERSION}${suffix}-${arch_tag} ."; done
+        return
+      fi
+      for reg in $REGISTRIES; do
+        podman build --platform "$plat" --file Dockerfile \
+          --build-arg "DATABASE_PROVIDER=$provider" --build-arg "DATABASE_URL_BUILD=$url" \
+          --build-arg "BUILD_DATE=$BUILD_DATE" --build-arg "VCS_REF=$VCS_REF" --build-arg "VERSION=$VERSION" \
+          -t "$reg:${VERSION}${suffix}-${arch_tag}" .
+        podman push "$reg:${VERSION}${suffix}-${arch_tag}"
+      done
+    fi
+  else
+    if (( ! DRY_RUN && ! LOCAL )); then
+      docker buildx inspect forgehub-release >/dev/null 2>&1 || docker buildx create --name forgehub-release --use >/dev/null
+      docker buildx use forgehub-release
+    fi
+    tag_args=()
+    for reg in $REGISTRIES; do
+      tag_args+=(-t "$reg:${VERSION}${suffix}" -t "$reg:${BASE}${suffix}" -t "$reg:latest${suffix}")
+    done
+    if (( LOCAL )); then out=(--load); plat=(); else out=(--push); plat=(--platform "$PLATFORMS"); fi
+    cmd=(docker buildx build "${plat[@]}" --file Dockerfile
+         --build-arg "DATABASE_PROVIDER=$provider" --build-arg "DATABASE_URL_BUILD=$url"
+         --build-arg "BUILD_DATE=$BUILD_DATE" --build-arg "VCS_REF=$VCS_REF" --build-arg "VERSION=$VERSION"
+         "${tag_args[@]}" "${out[@]}" .)
+    if (( DRY_RUN )); then printf '    %q ' "${cmd[@]}"; echo; else "${cmd[@]}"; fi
+  fi
+}
 
+# main loop
 for v in "${VARIANTS[@]}"; do
   provider="${v%%:*}"; rest="${v#*:}"; suffix="${rest%%:*}"; url="${rest#*:}"
-  tag_args=()
-  for reg in $REGISTRIES; do
-    tag_args+=(-t "$reg:${VERSION}${suffix}" -t "$reg:${BASE}${suffix}" -t "$reg:latest${suffix}")
-  done
   echo "==> $provider  (${VERSION}${suffix}, ${BASE}${suffix}, latest${suffix})"
-  if (( LOCAL )); then out=(--load); plat=(); else out=(--push); plat=(--platform "$PLATFORMS"); fi
-  cmd=(docker buildx build "${plat[@]}" --file Dockerfile
-       --build-arg "DATABASE_PROVIDER=$provider" --build-arg "DATABASE_URL_BUILD=$url"
-       --build-arg "BUILD_DATE=$BUILD_DATE" --build-arg "VCS_REF=$VCS_REF" --build-arg "VERSION=$VERSION"
-       "${tag_args[@]}" "${out[@]}" .)
-  if (( DRY_RUN )); then printf '    %q ' "${cmd[@]}"; echo; else "${cmd[@]}"; fi
+  if (( PODMAN )) && ! (( LOCAL )); then
+    IFS=',' read -ra PLAT_ARR <<< "$PLATFORMS"
+    if (( DRY_RUN )); then
+      for plat in "${PLAT_ARR[@]}"; do
+        arch_tag="${plat//\//-}"
+        for reg in $REGISTRIES; do echo "    podman build --platform $plat -t $reg:${VERSION}${suffix}-${arch_tag} ."; done
+      done
+      for reg in $REGISTRIES; do echo "    podman manifest push $reg:${VERSION}${suffix} ..."; done
+    else
+      for plat in "${PLAT_ARR[@]}"; do
+        build_one "$provider" "$suffix" "$url" "$plat" push
+      done
+      for reg in $REGISTRIES; do
+        manifest="$reg:${VERSION}${suffix}"
+        podman manifest create "$manifest" 2>/dev/null || true
+        for plat in "${PLAT_ARR[@]}"; do
+          arch_tag="${plat//\//-}"
+          podman manifest add "$manifest" "$reg:${VERSION}${suffix}-${arch_tag}"
+        done
+        podman manifest push "$manifest" "docker://$reg:${VERSION}${suffix}"
+        podman manifest push "$manifest" "docker://$reg:${BASE}${suffix}"
+        podman manifest push "$manifest" "docker://$reg:latest${suffix}"
+      done
+    fi
+  elif (( PODMAN )) && (( LOCAL )); then
+    plat="$(uname -m)"; [[ "$plat" == "x86_64" ]] && plat="linux/amd64" || plat="linux/arm64"
+    build_one "$provider" "$suffix" "$url" "$plat" load
+  else
+    tag_args=()
+    for reg in $REGISTRIES; do
+      tag_args+=(-t "$reg:${VERSION}${suffix}" -t "$reg:${BASE}${suffix}" -t "$reg:latest${suffix}")
+    done
+    if (( LOCAL )); then out=(--load); plat=(); else out=(--push); plat=(--platform "$PLATFORMS"); fi
+    cmd=(docker buildx build "${plat[@]}" --file Dockerfile
+         --build-arg "DATABASE_PROVIDER=$provider" --build-arg "DATABASE_URL_BUILD=$url"
+         --build-arg "BUILD_DATE=$BUILD_DATE" --build-arg "VCS_REF=$VCS_REF" --build-arg "VERSION=$VERSION"
+         "${tag_args[@]}" "${out[@]}" .)
+    if (( DRY_RUN )); then printf '    %q ' "${cmd[@]}"; echo; else "${cmd[@]}"; fi
+  fi
 done
 
 echo "Done: $VERSION"
