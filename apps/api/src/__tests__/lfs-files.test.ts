@@ -45,7 +45,7 @@ import type { FastifyInstance } from "fastify";
 import { prisma } from "../prisma.js";
 import { officialWasmDiffOutcome } from "../fhr/official-handlers.js";
 import { createTestRepo, makeCommit, type TestRepo } from "./helpers/git.js";
-import { createTestServer } from "./helpers/server.js";
+import { createTestServer, authHeader } from "./helpers/server.js";
 import { writeLfsObject } from "../git-storage.js";
 import { listBlobSizes } from "../git-utils.js";
 import { LFS_POINTER_MIN_BYTES, parseLfsPointer } from "../lfs/pointers.js";
@@ -218,7 +218,7 @@ describe("routes, through LFS pointers", () => {
     expect(off.body).toBe(pointer(MODEL));
   });
 
-  it("/rawblob answers a Range for a file in LFS, which it can read from any offset", async () => {
+  it("/rawblob answers every Range form for a file in LFS, which it can read from any offset", async () => {
     const at = `/repos/acme/art/rawblob?path=notes/lantern.md&sha=${first}`;
     const etag = `"${sha256(NOTES)}"`;
     const ranged = (range: string, headers: Record<string, string> = {}, method: "GET" | "HEAD" = "GET") =>
@@ -240,6 +240,12 @@ describe("routes, through LFS pointers", () => {
     expect(rest.statusCode).toBe(206);
     expect(rest.rawPayload.equals(NOTES.subarray(-30))).toBe(true);
     expect((await ranged("bytes=-10")).rawPayload.equals(NOTES.subarray(-10))).toBe(true);
+    // The clipped and the exact end: an end past the file is not an error, it
+    // names the last byte (`parseRange` clamps), and the exact end serves one.
+    expect((await ranged("bytes=5-999999")).rawPayload.equals(NOTES.subarray(5))).toBe(true);
+    expect((await ranged(`bytes=${NOTES.length - 1}-${NOTES.length - 1}`)).rawPayload.equals(NOTES.subarray(-1))).toBe(
+      true,
+    );
 
     // The file changed since that download started: all of it, not a piece of
     // the new one spliced onto the old.
@@ -287,6 +293,56 @@ describe("routes, through LFS pointers", () => {
     expect(res.body).toBe("just text\n");
     expect(res.headers["accept-ranges"]).toBe("none");
     expect(res.headers["content-range"]).toBeUndefined();
+  });
+
+  it("a Range on a private repo goes through the same authorization as the whole file (#178)", async () => {
+    // The ranged path shares the whole-file path's pre-flight, so a range must
+    // never become a way to learn about a file its reader may not open: a 206
+    // hands over bytes, and even a 416 leaks the file's size through
+    // `Content-Range: bytes */<size>` — an oracle unless authorization runs
+    // first. Both answers below are the route's "no such repository for you"
+    // 404, byte-identical to what a rangeless GET gets.
+    vi.mocked(prisma.repo.findFirst).mockResolvedValue({ ...REPO, visibility: "PRIVATE" } as never);
+    const at = `/repos/acme/art/rawblob?path=notes/lantern.md&sha=${first}`;
+    const etag = `"${sha256(NOTES)}"`;
+
+    // A guest: the whole file is 404, and so is every range of it.
+    expect((await app.inject({ method: "GET", url: at })).statusCode).toBe(404);
+    for (const range of ["bytes=0-9", `bytes=${NOTES.length}-`, "bytes=-10", "bytes=999999-", "bytes=0-1,5-6"]) {
+      const ranged = await app.inject({ method: "GET", url: at, headers: { range } });
+      expect(ranged.statusCode, range).toBe(404);
+      expect(ranged.headers["content-range"], range).toBeUndefined();
+      expect(ranged.headers["accept-ranges"], range).toBeUndefined();
+    }
+    // A HEAD — which the route answers from the pre-flight and without reading
+    // anything — must not say "yes" where a GET says no either.
+    expect((await app.inject({ method: "HEAD", url: at, headers: { range: "bytes=0-9" } })).statusCode).toBe(404);
+
+    // A signed-in non-collaborator gets the same 404, range or not.
+    const stranger = { headers: { authorization: await authHeader(app, "stranger-1") } };
+    expect((await app.inject({ method: "GET", url: at, ...stranger })).statusCode).toBe(404);
+    expect(
+      (await app.inject({ method: "GET", url: at, headers: { ...stranger.headers, range: "bytes=0-9" } })).statusCode,
+    ).toBe(404);
+
+    // The owner may read, whole or in parts — authorization, not the range,
+    // decides; and the ETag is theirs to resume against either way.
+    const owner = { headers: { authorization: await authHeader(app, "owner") } };
+    const whole = await app.inject({ method: "GET", url: at, ...owner });
+    expect(whole.statusCode).toBe(200);
+    expect(whole.rawPayload.equals(NOTES)).toBe(true);
+    const piece = await app.inject({ method: "GET", url: at, headers: { ...owner.headers, range: "bytes=5-9" } });
+    expect(piece.statusCode).toBe(206);
+    expect(piece.rawPayload.equals(NOTES.subarray(5, 10))).toBe(true);
+    expect(piece.headers["etag"]).toBe(etag);
+    // Still denied past the end, with its size named, for the reader who may read.
+    const past = await app.inject({
+      method: "GET",
+      url: at,
+      headers: { ...owner.headers, range: `bytes=${NOTES.length}-` },
+    });
+    expect(past.statusCode).toBe(416);
+    expect(past.headers["content-range"]).toBe(`bytes */${NOTES.length}`);
   });
 
   it("/blob-meta describes the object and says it's in LFS", async () => {
